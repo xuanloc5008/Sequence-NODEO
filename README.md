@@ -46,7 +46,29 @@ python VisualizeRegistrationGIF.py \
   --output "./registration_gifs/patient001_registration.gif"
 ```
 
-The GIF columns are: `TARGET` baseline frame, `PREDICTED` warped baseline frame, and `FIXED` actual follow-up frame.
+The GIF columns are: `SOURCE` frame, `PREDICTED` warped source frame, and `FIXED` actual follow-up frame.
+
+To use the ACDC ED frame as the source frame and deform it to later frames:
+
+```bash
+python SequentialRegistration.py \
+  --sequence_patterns "./preprocessed_sequences/patient001_sequence.npz" \
+  --source_frame ed \
+  --savepath ./result_sequence_ed \
+  --gif_dir ./registration_gifs_ed
+```
+
+`SequentialRegistration.py` reads `ed_frame_index0` from the `.npz`; if the `.npz` was created before that metadata existed, it falls back to the raw ACDC `Info.cfg` saved in `source_path`. The selected original frame indices are saved in `selected_frame_indices.txt` under the patient result folder.
+
+To create the ED-source GIF after training:
+
+```bash
+python VisualizeRegistrationGIF.py \
+  --sequence_npz "./preprocessed_sequences/patient001_sequence.npz" \
+  --result_dir "./result_sequence_ed/patient001" \
+  --frame_indices_file "./result_sequence_ed/patient001/selected_frame_indices.txt" \
+  --output "./registration_gifs_ed/patient001_registration.gif"
+```
 
 ## Label Index 
 OASIS: [2, 3, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 24, 28, 41, 42, 43, 46, 47, 49, 50, 51, 52, 53, 54, 60]

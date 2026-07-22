@@ -225,6 +225,26 @@ def patient_id_from_path(path):
     return os.path.splitext(name)[0]
 
 
+def read_acdc_info(image_path):
+    info_path = os.path.join(os.path.dirname(image_path), "Info.cfg")
+    info = {}
+    if not os.path.exists(info_path):
+        return info
+    with open(info_path, "r") as f:
+        for line in f:
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            info[key.strip()] = value.strip()
+    return info
+
+
+def frame_index0_from_info(info, key):
+    if key not in info:
+        return -1
+    return int(info[key]) - 1
+
+
 def main(config):
     if config.single_file is not None:
         patient_paths = [config.single_file]
@@ -238,6 +258,7 @@ def main(config):
     os.makedirs(config.output_dir, exist_ok=True)
     for patient_path in patient_paths:
         patient_id = patient_id_from_path(patient_path)
+        acdc_info = read_acdc_info(patient_path)
         sequence, roi_start, roi_stop, original_shape, used_roi_source, label_paths = preprocess_acdc_4d(
             patient_path,
             time_axis=config.time_axis,
@@ -262,6 +283,8 @@ def main(config):
             roi_source=used_roi_source,
             roi_labels=np.asarray(config.roi_labels, dtype=np.int32),
             label_paths=np.asarray(label_paths),
+            ed_frame_index0=np.asarray(frame_index0_from_info(acdc_info, "ED"), dtype=np.int32),
+            es_frame_index0=np.asarray(frame_index0_from_info(acdc_info, "ES"), dtype=np.int32),
         )
         print("Saved %s shape=%s roi=%s:%s source=%s" % (
             output_path, sequence.shape, roi_start.tolist(), roi_stop.tolist(), used_roi_source))
