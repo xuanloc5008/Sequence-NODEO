@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from Loss import NCC, magnitude_loss, neg_Jdet_loss, smoothloss_loss
-from Network import BrainNet
+from Network import BrainNet, ConvTimeNet
 from NeuralODE import SequentialNeuralODE
 from Utils import SpatialTransformer, generate_grid3D_tensor, save_nii
 
@@ -36,13 +36,22 @@ def sequence_registration(config, device, sequence):
     moving = sequence[0:1]
     fixed = sequence[1:]
 
-    network = BrainNet(img_sz=im_shape,
-                       smoothing_kernel=config.smoothing_kernel,
-                       smoothing_win=config.smoothing_win,
-                       smoothing_pass=config.smoothing_pass,
-                       ds=config.ds,
-                       bs=config.bs,
-                       time_channels=config.time_channels).to(device)
+    if config.network == "conv":
+        network = ConvTimeNet(img_sz=im_shape,
+                              smoothing_kernel=config.smoothing_kernel,
+                              smoothing_win=config.smoothing_win,
+                              smoothing_pass=config.smoothing_pass,
+                              time_channels=config.time_channels,
+                              base_channels=config.base_channels,
+                              velocity_scale=config.velocity_scale).to(device)
+    else:
+        network = BrainNet(img_sz=im_shape,
+                           smoothing_kernel=config.smoothing_kernel,
+                           smoothing_win=config.smoothing_win,
+                           smoothing_pass=config.smoothing_pass,
+                           ds=config.ds,
+                           bs=config.bs,
+                           time_channels=config.time_channels).to(device)
 
     ode_train = SequentialNeuralODE(
         network,
@@ -67,6 +76,7 @@ def sequence_registration(config, device, sequence):
         all_phi_voxel = (all_phi + 1.) / 2. * scale_factor
 
         loss_sim = torch.zeros((), dtype=torch.float32, device=device)
+        loss_mse = torch.zeros((), dtype=torch.float32, device=device)
         loss_J = torch.zeros((), dtype=torch.float32, device=device)
         loss_df = torch.zeros((), dtype=torch.float32, device=device)
         warped_frames = []
@@ -76,7 +86,9 @@ def sequence_registration(config, device, sequence):
         for frame_idx in range(1, sequence.size(0)):
             df = all_phi_voxel[frame_idx] - grid_voxel
             warped, df_with_grid = st(moving, df, return_phi=True)
-            loss_sim = loss_sim + loss_NCC(warped, fixed[frame_idx - 1:frame_idx])
+            target = fixed[frame_idx - 1:frame_idx]
+            loss_sim = loss_sim + loss_NCC(warped, target)
+            loss_mse = loss_mse + torch.mean((warped - target) ** 2)
             loss_J = loss_J + neg_Jdet_loss(df_with_grid)
             loss_df = loss_df + smoothloss_loss(df)
             warped_frames.append(warped.detach())
@@ -85,20 +97,24 @@ def sequence_registration(config, device, sequence):
 
         num_targets = sequence.size(0) - 1
         loss_sim = loss_sim / num_targets
+        loss_mse = config.lambda_mse * loss_mse / num_targets
         loss_J = config.lambda_J * loss_J / num_targets
         loss_df = config.lambda_df * loss_df / num_targets
         loss_v = config.lambda_v * magnitude_loss(all_v)
-        loss = loss_sim + loss_J + loss_df + loss_v
+        loss = loss_sim + loss_mse + loss_J + loss_df + loss_v
 
         optimizer.zero_grad()
         loss.backward()
+        if config.grad_clip is not None and config.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(ode_train.parameters(), config.grad_clip)
         optimizer.step()
 
         if (epoch + 1) % config.print_every == 0:
             last_df_mag = torch.sqrt((dfs[-1] ** 2).sum(dim=1)).detach()
-            print("Iteration: {0} Loss_sim: {1:.3e} loss_J: {2:.3e} loss_df: {3:.3e} df_mean: {4:.3e} df_max: {5:.3e}".format(
+            print("Iteration: {0} Loss_sim: {1:.3e} loss_mse: {2:.3e} loss_J: {3:.3e} loss_df: {4:.3e} df_mean: {5:.3e} df_max: {6:.3e}".format(
                 epoch + 1,
                 loss_sim.item(),
+                loss_mse.item(),
                 loss_J.item(),
                 loss_df.item(),
                 last_df_mag.mean().item(),
@@ -294,9 +310,12 @@ if __name__ == '__main__':
 
     parser.add_argument("--ds", type=int, default=2)
     parser.add_argument("--bs", type=int, default=16)
-    parser.add_argument("--time_channels", type=int, default=2)
+    parser.add_argument("--network", type=str, default="conv", choices=["conv", "brainnet"])
+    parser.add_argument("--base_channels", type=int, default=16)
+    parser.add_argument("--velocity_scale", type=float, default=1.0)
+    parser.add_argument("--time_channels", type=int, default=3)
     parser.add_argument("--smoothing_kernel", type=str, default="AK")
-    parser.add_argument("--smoothing_win", type=int, default=15)
+    parser.add_argument("--smoothing_win", type=int, default=5)
     parser.add_argument("--smoothing_pass", type=int, default=1)
 
     parser.add_argument("--steps_per_interval", type=int, default=1)
@@ -307,6 +326,8 @@ if __name__ == '__main__':
     parser.add_argument("--lambda_J", type=float, default=2.5)
     parser.add_argument("--lambda_df", type=float, default=0.05)
     parser.add_argument("--lambda_v", type=float, default=0.00005)
+    parser.add_argument("--lambda_mse", type=float, default=0.02)
+    parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--print_every", type=int, default=20)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--gif_dir", type=str, default=None)

@@ -126,9 +126,9 @@ class BrainNet(ODEF):
         if self.time_channels >= 1:
             channels.append(torch.ones_like(x[:, :1]) * t)
         if self.time_channels >= 2:
-            channels.append(torch.ones_like(x[:, :1]) * torch.sin(np.pi * t))
+            channels.append(torch.ones_like(x[:, :1]) * torch.sin(t))
         if self.time_channels >= 3:
-            channels.append(torch.ones_like(x[:, :1]) * torch.cos(np.pi * t))
+            channels.append(torch.ones_like(x[:, :1]) * torch.cos(t))
         while len(channels) < self.time_channels:
             channels.append(torch.ones_like(x[:, :1]) * (t ** (len(channels) + 1)))
         return torch.cat([x] + channels[:self.time_channels], dim=1)
@@ -165,3 +165,83 @@ class BrainNet(ODEF):
                 x_z = self.sk(x[:, 2, :, :, :].unsqueeze(1))
                 x = torch.cat([x_x, x_y, x_z], 1)
         return x
+
+
+class ConvBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super(ConvBlock, self).__init__()
+        self.block = nn.Sequential(
+            nn.Conv3d(in_channels, out_channels, kernel_size=3, padding=1, padding_mode="replicate"),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv3d(out_channels, out_channels, kernel_size=3, padding=1, padding_mode="replicate"),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class ConvTimeNet(ODEF):
+    def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass,
+                 time_channels=3, base_channels=16, velocity_scale=1.0):
+        super(ConvTimeNet, self).__init__()
+        self.img_sz = img_sz
+        self.time_channels = time_channels
+        self.smoothing_kernel = smoothing_kernel
+        self.smoothing_pass = smoothing_pass
+        self.velocity_scale = velocity_scale
+
+        in_channels = 3 + self.time_channels
+        c = base_channels
+        self.enc0 = ConvBlock(in_channels, c)
+        self.down1 = nn.Conv3d(c, c * 2, kernel_size=3, stride=2, padding=1, padding_mode="replicate")
+        self.enc1 = ConvBlock(c * 2, c * 2)
+        self.down2 = nn.Conv3d(c * 2, c * 4, kernel_size=3, stride=2, padding=1, padding_mode="replicate")
+        self.bottleneck = ConvBlock(c * 4, c * 4)
+        self.dec1 = ConvBlock(c * 4 + c * 2, c * 2)
+        self.dec0 = ConvBlock(c * 2 + c, c)
+        self.out = nn.Conv3d(c, 3, kernel_size=3, padding=1, padding_mode="replicate")
+
+        if self.smoothing_kernel == 'AK':
+            self.sk = AveragingKernel(win=smoothing_win)
+        else:
+            self.sk = GaussianKernel(win=smoothing_win, nsig=0.1)
+
+    def _append_time_channels(self, x, t):
+        if self.time_channels == 0:
+            return x
+        if t is None:
+            t = torch.zeros((), dtype=x.dtype, device=x.device)
+        t = torch.as_tensor(t, dtype=x.dtype, device=x.device).reshape(())
+        channels = []
+        if self.time_channels >= 1:
+            channels.append(torch.ones_like(x[:, :1]) * t)
+        if self.time_channels >= 2:
+            channels.append(torch.ones_like(x[:, :1]) * torch.sin(t))
+        if self.time_channels >= 3:
+            channels.append(torch.ones_like(x[:, :1]) * torch.cos(t))
+        while len(channels) < self.time_channels:
+            channels.append(torch.ones_like(x[:, :1]) * (t ** (len(channels) + 1)))
+        return torch.cat([x] + channels[:self.time_channels], dim=1)
+
+    def forward(self, x, t=None):
+        imgx, imgy, imgz = self.img_sz
+        x = self._append_time_channels(x, t)
+        e0 = self.enc0(x)
+        e1 = self.enc1(self.down1(e0))
+        b = self.bottleneck(self.down2(e1))
+        d1 = F.interpolate(b, size=e1.shape[2:], mode="trilinear", align_corners=True)
+        d1 = self.dec1(torch.cat([d1, e1], dim=1))
+        d0 = F.interpolate(d1, size=e0.shape[2:], mode="trilinear", align_corners=True)
+        d0 = self.dec0(torch.cat([d0, e0], dim=1))
+        v = self.out(d0)
+        v = v[:, :, :imgx, :imgy, :imgz] * self.velocity_scale
+        for _ in range(self.smoothing_pass):
+            if self.smoothing_kernel == 'AK':
+                v = self.sk(v)
+            else:
+                v_x = self.sk(v[:, 0, :, :, :].unsqueeze(1))
+                v_y = self.sk(v[:, 1, :, :, :].unsqueeze(1))
+                v_z = self.sk(v[:, 2, :, :, :].unsqueeze(1))
+                v = torch.cat([v_x, v_y, v_z], 1)
+        return v
