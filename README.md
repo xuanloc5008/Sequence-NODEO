@@ -55,7 +55,10 @@ python SequentialRegistration.py \
   --sequence_patterns "./preprocessed_sequences/patient001_sequence.npz" \
   --source_frame ed \
   --savepath ./result_sequence_ed \
-  --gif_dir ./registration_gifs_ed
+  --gif_dir ./registration_gifs_ed \
+  --panel_dir ./registration_panels_ed \
+  --panel_slice 5 \
+  --STEP_SIZE 0.001
 ```
 
 `SequentialRegistration.py` reads `ed_frame_index0` from the `.npz`; if the `.npz` was created before that metadata existed, it falls back to the raw ACDC `Info.cfg` saved in `source_path`. The selected original frame indices are saved in `selected_frame_indices.txt` under the patient result folder.
@@ -68,6 +71,17 @@ python VisualizeRegistrationGIF.py \
   --result_dir "./result_sequence_ed/patient001" \
   --frame_indices_file "./result_sequence_ed/patient001/selected_frame_indices.txt" \
   --output "./registration_gifs_ed/patient001_registration.gif"
+```
+
+To create the four-panel PNG view after training:
+
+```bash
+python VisualizeRegistrationPanel.py \
+  --sequence_npz "./preprocessed_sequences/patient001_sequence.npz" \
+  --result_dir "./result_sequence_ed/patient001" \
+  --frame_indices_file "./result_sequence_ed/patient001/selected_frame_indices.txt" \
+  --output_dir "./registration_panels_ed/patient001" \
+  --slice_index 5
 ```
 
 ## Label Index 

@@ -3,3 +3,4 @@ scipy
 nibabel
 torch
 imageio
+matplotlib
