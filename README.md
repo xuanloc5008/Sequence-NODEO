@@ -31,10 +31,22 @@ Then optimize one NODEO parameter set per patient sequence:
 ```bash
 python SequentialRegistration.py \
   --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
-  --savepath ./result_sequence
+  --savepath ./result_sequence \
+  --gif_dir ./registration_gifs
 ```
 
 `PreprocessACDCSequence.py` crops an LV/RV/myocardium ROI from ACDC label masks when available, falls back to foreground ROI otherwise, and normalizes each frame. `SequentialRegistration.py` then integrates a time-conditioned velocity field with Euler steps and accumulates the image similarity loss over all follow-up frames.
+
+To create a GIF after registration has already finished:
+
+```bash
+python VisualizeRegistrationGIF.py \
+  --sequence_npz "./preprocessed_sequences/patient001_sequence.npz" \
+  --result_dir "./result_sequence/patient001" \
+  --output "./registration_gifs/patient001_registration.gif"
+```
+
+The GIF columns are: `TARGET` baseline frame, `PREDICTED` warped baseline frame, and `FIXED` actual follow-up frame.
 
 ## Label Index 
 OASIS: [2, 3, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 24, 28, 41, 42, 43, 46, 47, 49, 50, 51, 52, 53, 54, 60]

@@ -156,6 +156,17 @@ def main(config):
         runtime = time.time() - t
         patient_savepath = os.path.join(config.savepath, patient_id)
         save_sequence_result(patient_savepath, result)
+        if config.gif_dir is not None:
+            from VisualizeRegistrationGIF import save_registration_gif
+            gif_path = os.path.join(config.gif_dir, "%s_registration.gif" % patient_id)
+            save_registration_gif(
+                sequence_npz=patient_path,
+                result_dir=patient_savepath,
+                output=gif_path,
+                slice_index=config.gif_slice,
+                duration=config.gif_duration,
+            )
+            print("---GIF Saved: %s---" % gif_path)
         print("Best loss: %.6f" % result["loss"])
         print("Sequential Registration Running Time:", runtime)
         print("---Results Saved: %s---" % patient_savepath)
@@ -185,5 +196,8 @@ if __name__ == '__main__':
     parser.add_argument("--lambda_v", type=float, default=0.00005)
     parser.add_argument("--print_every", type=int, default=20)
     parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--gif_dir", type=str, default=None)
+    parser.add_argument("--gif_slice", type=int, default=None)
+    parser.add_argument("--gif_duration", type=float, default=0.35)
 
     main(parser.parse_args())
