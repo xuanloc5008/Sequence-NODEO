@@ -185,11 +185,12 @@ class NeuralODE(nn.Module):
 
 
 class SequentialNeuralODE(nn.Module):
-    def __init__(self, func, steps_per_interval=1):
+    def __init__(self, func, steps_per_interval=1, step_size=0.001):
         super(SequentialNeuralODE, self).__init__()
         assert isinstance(func, ODEF)
         self.func = func
         self.steps_per_interval = max(1, int(steps_per_interval))
+        self.step_size = step_size
 
     def forward(self, z0, frame_times):
         """
@@ -207,7 +208,7 @@ class SequentialNeuralODE(nn.Module):
             for i_step in range(self.steps_per_interval):
                 t_cur = t0 + dt * i_step
                 v = self.func(z, t_cur)
-                z = z + dt * v
+                z = z + self.step_size * dt * v
                 velocities.append(v)
             states.append(z)
         return torch.stack(states, dim=0), torch.stack(velocities, dim=0)

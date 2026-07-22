@@ -44,7 +44,11 @@ def sequence_registration(config, device, sequence):
                        bs=config.bs,
                        time_channels=config.time_channels).to(device)
 
-    ode_train = SequentialNeuralODE(network, steps_per_interval=config.steps_per_interval).to(device)
+    ode_train = SequentialNeuralODE(
+        network,
+        steps_per_interval=config.steps_per_interval,
+        step_size=config.STEP_SIZE,
+    ).to(device)
     optimizer = torch.optim.Adam(ode_train.parameters(), lr=config.lr, amsgrad=True)
     loss_NCC = NCC(win=fit_ncc_window(config.NCC_win, im_shape))
 
@@ -91,8 +95,15 @@ def sequence_registration(config, device, sequence):
         optimizer.step()
 
         if (epoch + 1) % config.print_every == 0:
-            print("Iteration: {0} Loss_sim: {1:.3e} loss_J: {2:.3e} loss_df: {3:.3e}".format(
-                epoch + 1, loss_sim.item(), loss_J.item(), loss_df.item()))
+            last_df_mag = torch.sqrt((dfs[-1] ** 2).sum(dim=1)).detach()
+            print("Iteration: {0} Loss_sim: {1:.3e} loss_J: {2:.3e} loss_df: {3:.3e} df_mean: {4:.3e} df_max: {5:.3e}".format(
+                epoch + 1,
+                loss_sim.item(),
+                loss_J.item(),
+                loss_df.item(),
+                last_df_mag.mean().item(),
+                last_df_mag.max().item(),
+            ))
 
         if best_loss is None or loss.item() < best_loss:
             best_loss = loss.item()
@@ -140,11 +151,8 @@ def load_preprocessed_sequence(path):
     return sequence, metadata
 
 
-def read_acdc_info(source_path):
-    if source_path is None:
-        return {}
-    info_path = os.path.join(os.path.dirname(source_path), "Info.cfg")
-    if not os.path.exists(info_path):
+def read_acdc_info_from_path(info_path):
+    if info_path is None or not os.path.exists(info_path):
         return {}
     info = {}
     with open(info_path, "r") as f:
@@ -156,11 +164,33 @@ def read_acdc_info(source_path):
     return info
 
 
-def metadata_frame_index0(metadata, key):
+def read_acdc_info(source_path):
+    if source_path is None:
+        return {}
+    return read_acdc_info_from_path(os.path.join(os.path.dirname(source_path), "Info.cfg"))
+
+
+def info_from_config(metadata, config):
+    if config.info_path is not None:
+        return read_acdc_info_from_path(config.info_path)
+    if config.info_dir is not None:
+        patient_id = metadata["patient_id"]
+        candidates = [
+            os.path.join(config.info_dir, patient_id, "Info.cfg"),
+            os.path.join(config.info_dir, "Info.cfg"),
+        ]
+        for path in candidates:
+            info = read_acdc_info_from_path(path)
+            if info:
+                return info
+    return read_acdc_info(metadata.get("source_path"))
+
+
+def metadata_frame_index0(metadata, key, config):
     stored_key = "%s_frame_index0" % key.lower()
     if metadata.get(stored_key, -1) >= 0:
         return metadata[stored_key]
-    info = read_acdc_info(metadata.get("source_path"))
+    info = info_from_config(metadata, config)
     if key in info:
         return int(info[key]) - 1
     return -1
@@ -170,19 +200,27 @@ def select_sequence_window(sequence, metadata, config):
     if config.source_frame_index is not None:
         source_idx = config.source_frame_index
     elif config.source_frame == "ed":
-        source_idx = metadata_frame_index0(metadata, "ED")
+        source_idx = metadata_frame_index0(metadata, "ED", config)
     elif config.source_frame == "es":
-        source_idx = metadata_frame_index0(metadata, "ES")
+        source_idx = metadata_frame_index0(metadata, "ES", config)
     else:
         source_idx = 0
 
     if source_idx < 0 or source_idx >= sequence.shape[0]:
-        raise ValueError("Invalid source frame index %s for sequence with %d frames" % (source_idx, sequence.shape[0]))
+        raise ValueError(
+            "Invalid source frame index %s for sequence with %d frames. "
+            "The .npz may not contain ED/ES metadata, and Info.cfg was not found. "
+            "Pass --info_path /path/to/Info.cfg, --info_dir /path/to/database/training, "
+            "or pass --source_frame_index directly using 0-based indexing." % (source_idx, sequence.shape[0])
+        )
 
     if config.target_after_source:
         selected_indices = np.arange(source_idx, sequence.shape[0])
     else:
         selected_indices = np.concatenate([[source_idx], np.delete(np.arange(sequence.shape[0]), source_idx)])
+
+    if config.max_target_frames is not None:
+        selected_indices = selected_indices[:config.max_target_frames + 1]
 
     if selected_indices.size < 2:
         raise ValueError("Need at least one target frame after source frame %d" % source_idx)
@@ -223,6 +261,18 @@ def main(config):
                 frame_indices=selected_indices,
             )
             print("---GIF Saved: %s---" % gif_path)
+        if config.panel_dir is not None:
+            from VisualizeRegistrationPanel import save_registration_panels
+            panel_savepath = os.path.join(config.panel_dir, patient_id)
+            outputs = save_registration_panels(
+                sequence_npz=patient_path,
+                result_dir=patient_savepath,
+                output_dir=panel_savepath,
+                slice_index=config.panel_slice,
+                frame_indices=selected_indices,
+                max_panels=config.max_panels,
+            )
+            print("---Panel PNG Saved: %d files in %s---" % (len(outputs), panel_savepath))
         print("Best loss: %.6f" % result["loss"])
         print("Sequential Registration Running Time:", runtime)
         print("---Results Saved: %s---" % patient_savepath)
@@ -235,7 +285,10 @@ if __name__ == '__main__':
     parser.add_argument("--max_patients", type=int, default=None)
     parser.add_argument("--source_frame", type=str, default="first", choices=["first", "ed", "es"])
     parser.add_argument("--source_frame_index", type=int, default=None)
+    parser.add_argument("--info_path", type=str, default=None)
+    parser.add_argument("--info_dir", type=str, default=None)
     parser.add_argument("--target_after_source", action="store_true", default=True)
+    parser.add_argument("--max_target_frames", type=int, default=None)
     parser.add_argument("--adaptive_time", action="store_true")
     parser.add_argument("--frame_intervals", type=float, nargs="+", default=None)
 
@@ -247,6 +300,7 @@ if __name__ == '__main__':
     parser.add_argument("--smoothing_pass", type=int, default=1)
 
     parser.add_argument("--steps_per_interval", type=int, default=1)
+    parser.add_argument("--STEP_SIZE", type=float, default=0.001)
     parser.add_argument("--epoches", type=int, default=300)
     parser.add_argument("--NCC_win", type=int, default=21)
     parser.add_argument("--lr", type=float, default=0.005)
@@ -258,5 +312,8 @@ if __name__ == '__main__':
     parser.add_argument("--gif_dir", type=str, default=None)
     parser.add_argument("--gif_slice", type=int, default=None)
     parser.add_argument("--gif_duration", type=float, default=0.35)
+    parser.add_argument("--panel_dir", type=str, default=None)
+    parser.add_argument("--panel_slice", type=int, default=None)
+    parser.add_argument("--max_panels", type=int, default=None)
 
     main(parser.parse_args())
