@@ -2,6 +2,7 @@ import numpy as np
 import torch
 from torch import Tensor
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 def RK(z0, n_steps, f, h):
     '''
@@ -185,16 +186,23 @@ class NeuralODE(nn.Module):
 
 
 class SequentialNeuralODE(nn.Module):
-    def __init__(self, func, steps_per_interval=1, step_size=0.001):
+    def __init__(self, func, steps_per_interval=1, step_size=0.001, solver="euler", use_checkpoint=False):
         super(SequentialNeuralODE, self).__init__()
         assert isinstance(func, ODEF)
         self.func = func
         self.steps_per_interval = max(1, int(steps_per_interval))
         self.step_size = step_size
+        self.solver = solver
+        self.use_checkpoint = use_checkpoint
 
-    def forward(self, z0, frame_times):
+    def eval_func(self, z, t):
+        if self.use_checkpoint and z.requires_grad:
+            return checkpoint(lambda zz: self.func(zz, t), z, use_reentrant=False)
+        return self.func(z, t)
+
+    def forward(self, z0, frame_times, collect_velocities=True):
         """
-        Euler integration for sequence-aware registration.
+        Sequence-aware ODE integration.
         The same parameter set is reused across all frame intervals.
         """
         frame_times = frame_times.to(z0)
@@ -207,8 +215,65 @@ class SequentialNeuralODE(nn.Module):
             dt = (t1 - t0) / self.steps_per_interval
             for i_step in range(self.steps_per_interval):
                 t_cur = t0 + dt * i_step
-                v = self.func(z, t_cur)
-                z = z + self.step_size * dt * v
-                velocities.append(v)
+                h = self.step_size * dt
+                if self.solver == "rk4":
+                    k1 = self.eval_func(z, t_cur)
+                    k2 = self.eval_func(z + 0.5 * h * k1, t_cur + 0.5 * dt)
+                    k3 = self.eval_func(z + 0.5 * h * k2, t_cur + 0.5 * dt)
+                    k4 = self.eval_func(z + h * k3, t_cur + dt)
+                    v = (k1 + 2 * k2 + 2 * k3 + k4) / 6.0
+                else:
+                    v = self.eval_func(z, t_cur)
+                z = z + h * v
+                if collect_velocities:
+                    velocities.append(v)
             states.append(z)
-        return torch.stack(states, dim=0), torch.stack(velocities, dim=0)
+        if collect_velocities:
+            return torch.stack(states, dim=0), torch.stack(velocities, dim=0)
+        return torch.stack(states, dim=0), None
+
+
+class AdaptiveNeuralODE(nn.Module):
+    def __init__(self, func, step_size=0.001, method="dopri5", rtol=1e-3, atol=1e-4, use_adjoint=False):
+        super(AdaptiveNeuralODE, self).__init__()
+        assert isinstance(func, ODEF)
+        self.func = func
+        self.step_size = step_size
+        self.method = method
+        self.rtol = rtol
+        self.atol = atol
+        self.use_adjoint = use_adjoint
+
+    def forward(self, z0, frame_times, collect_velocities=True):
+        try:
+            if self.use_adjoint:
+                from torchdiffeq import odeint_adjoint as odeint
+            else:
+                from torchdiffeq import odeint
+        except ImportError as exc:
+            raise ImportError("Adaptive ODE solvers require torchdiffeq. Install with: pip install torchdiffeq") from exc
+
+        frame_times = frame_times.to(z0)
+
+        def dynamics(t, z):
+            return self.step_size * self.func(z, t)
+
+        if self.use_adjoint:
+            states = odeint(
+                dynamics,
+                z0,
+                frame_times,
+                method=self.method,
+                rtol=self.rtol,
+                atol=self.atol,
+                adjoint_params=tuple(self.func.parameters()),
+            )
+        else:
+            states = odeint(dynamics, z0, frame_times, method=self.method, rtol=self.rtol, atol=self.atol)
+        if not collect_velocities:
+            return states, None
+
+        velocities = []
+        for t, z in zip(frame_times[:-1], states[:-1]):
+            velocities.append(self.func(z, t))
+        return states, torch.stack(velocities, dim=0)

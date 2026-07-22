@@ -8,7 +8,7 @@ import torch
 
 from Loss import NCC, magnitude_loss, neg_Jdet_loss, smoothloss_loss
 from Network import BrainNet, ConvTimeNet
-from NeuralODE import SequentialNeuralODE
+from NeuralODE import AdaptiveNeuralODE, SequentialNeuralODE
 from Utils import SpatialTransformer, generate_grid3D_tensor, save_nii
 
 
@@ -28,6 +28,39 @@ def build_frame_times(num_frames, adaptive=False, frame_intervals=None):
         raise ValueError("frame_intervals must have num_frames - 1 values")
     times = np.concatenate([[0.0], np.cumsum(intervals)])
     return torch.from_numpy(times).float()
+
+
+def spatial_gradient(img):
+    dx = img[:, :, 1:, :, :] - img[:, :, :-1, :, :]
+    dy = img[:, :, :, 1:, :] - img[:, :, :, :-1, :]
+    dz = img[:, :, :, :, 1:] - img[:, :, :, :, :-1]
+    return dx, dy, dz
+
+
+def image_gradient_loss(warped, target):
+    wx, wy, wz = spatial_gradient(warped)
+    tx, ty, tz = spatial_gradient(target)
+    return ((wx - tx) ** 2).mean() + ((wy - ty) ** 2).mean() + ((wz - tz) ** 2).mean()
+
+
+def weighted_mse_loss(warped, target, weight_scale=2.0):
+    target_abs = torch.abs(target)
+    denom = target_abs.mean().detach() + 1e-6
+    weight = 1.0 + weight_scale * torch.clamp(target_abs / denom, 0.0, 3.0)
+    return torch.mean(weight * (warped - target) ** 2)
+
+
+def frame_loss_weight(frame_idx, num_targets, power=0.0):
+    if power <= 0:
+        return 1.0
+    return (frame_idx / float(num_targets)) ** power
+
+
+def scaling_and_squaring(vec, transformer, steps=7):
+    flow = vec / float(2 ** steps)
+    for _ in range(steps):
+        flow = flow + transformer(flow, flow)
+    return flow
 
 
 def sequence_registration(config, device, sequence):
@@ -53,12 +86,26 @@ def sequence_registration(config, device, sequence):
                            bs=config.bs,
                            time_channels=config.time_channels).to(device)
 
-    ode_train = SequentialNeuralODE(
-        network,
-        steps_per_interval=config.steps_per_interval,
-        step_size=config.STEP_SIZE,
-    ).to(device)
-    optimizer = torch.optim.Adam(ode_train.parameters(), lr=config.lr, amsgrad=True)
+    if config.integration == "adaptive_ode":
+        ode_train = AdaptiveNeuralODE(
+            network,
+            step_size=config.STEP_SIZE,
+            method=config.adaptive_method,
+            rtol=config.adaptive_rtol,
+            atol=config.adaptive_atol,
+            use_adjoint=config.adaptive_adjoint,
+        ).to(device)
+    elif config.integration == "ode":
+        ode_train = SequentialNeuralODE(
+            network,
+            steps_per_interval=config.steps_per_interval,
+            step_size=config.STEP_SIZE,
+            solver=config.ode_solver,
+            use_checkpoint=config.ode_checkpoint,
+        ).to(device)
+    else:
+        ode_train = None
+    optimizer = torch.optim.Adam(network.parameters(), lr=config.lr, amsgrad=True)
     loss_NCC = NCC(win=fit_ncc_window(config.NCC_win, im_shape))
 
     scale_factor = torch.tensor(im_shape).to(device).view(1, 3, 1, 1, 1) * 1.
@@ -72,49 +119,75 @@ def sequence_registration(config, device, sequence):
     best_loss = None
     best = None
     for epoch in range(config.epoches):
-        all_phi, all_v = ode_train(grid, frame_times)
-        all_phi_voxel = (all_phi + 1.) / 2. * scale_factor
+        precomputed_dfs = None
+        if config.integration == "scaling_squaring":
+            v_norm = network(grid, frame_times[0])
+            v_voxel = v_norm * config.STEP_SIZE * scale_factor / 2.
+            precomputed_dfs = []
+            for frame_idx in range(1, sequence.size(0)):
+                delta_t = frame_times[frame_idx] - frame_times[0]
+                precomputed_dfs.append(scaling_and_squaring(v_voxel * delta_t, st, config.ss_steps))
+            all_v = v_norm.unsqueeze(0) if config.lambda_v > 0 else None
+        else:
+            all_phi, all_v = ode_train(grid, frame_times, collect_velocities=config.lambda_v > 0)
+            all_phi_voxel = (all_phi + 1.) / 2. * scale_factor
 
         loss_sim = torch.zeros((), dtype=torch.float32, device=device)
         loss_mse = torch.zeros((), dtype=torch.float32, device=device)
+        loss_wmse = torch.zeros((), dtype=torch.float32, device=device)
+        loss_grad = torch.zeros((), dtype=torch.float32, device=device)
         loss_J = torch.zeros((), dtype=torch.float32, device=device)
         loss_df = torch.zeros((), dtype=torch.float32, device=device)
+        weight_sum = 0.0
         warped_frames = []
         dfs = []
         dfs_with_grid = []
 
         for frame_idx in range(1, sequence.size(0)):
-            df = all_phi_voxel[frame_idx] - grid_voxel
+            if precomputed_dfs is None:
+                df = all_phi_voxel[frame_idx] - grid_voxel
+            else:
+                df = precomputed_dfs[frame_idx - 1]
             warped, df_with_grid = st(moving, df, return_phi=True)
             target = fixed[frame_idx - 1:frame_idx]
-            loss_sim = loss_sim + loss_NCC(warped, target)
-            loss_mse = loss_mse + torch.mean((warped - target) ** 2)
-            loss_J = loss_J + neg_Jdet_loss(df_with_grid)
-            loss_df = loss_df + smoothloss_loss(df)
+            weight = frame_loss_weight(frame_idx, sequence.size(0) - 1, config.frame_loss_weight_power)
+            loss_sim = loss_sim + weight * loss_NCC(warped, target)
+            loss_mse = loss_mse + weight * torch.mean((warped - target) ** 2)
+            loss_wmse = loss_wmse + weight * weighted_mse_loss(warped, target, config.target_weight_scale)
+            loss_grad = loss_grad + weight * image_gradient_loss(warped, target)
+            loss_J = loss_J + weight * neg_Jdet_loss(df_with_grid)
+            loss_df = loss_df + weight * smoothloss_loss(df)
+            weight_sum += weight
             warped_frames.append(warped.detach())
             dfs.append(df.detach())
             dfs_with_grid.append(df_with_grid.detach())
 
-        num_targets = sequence.size(0) - 1
-        loss_sim = loss_sim / num_targets
-        loss_mse = config.lambda_mse * loss_mse / num_targets
-        loss_J = config.lambda_J * loss_J / num_targets
-        loss_df = config.lambda_df * loss_df / num_targets
-        loss_v = config.lambda_v * magnitude_loss(all_v)
-        loss = loss_sim + loss_mse + loss_J + loss_df + loss_v
+        loss_sim = loss_sim / weight_sum
+        loss_mse = config.lambda_mse * loss_mse / weight_sum
+        loss_wmse = config.lambda_weighted_mse * loss_wmse / weight_sum
+        loss_grad = config.lambda_grad * loss_grad / weight_sum
+        loss_J = config.lambda_J * loss_J / weight_sum
+        loss_df = config.lambda_df * loss_df / weight_sum
+        if all_v is None:
+            loss_v = torch.zeros((), dtype=torch.float32, device=device)
+        else:
+            loss_v = config.lambda_v * magnitude_loss(all_v)
+        loss = loss_sim + loss_mse + loss_wmse + loss_grad + loss_J + loss_df + loss_v
 
         optimizer.zero_grad()
         loss.backward()
         if config.grad_clip is not None and config.grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(ode_train.parameters(), config.grad_clip)
+            torch.nn.utils.clip_grad_norm_(network.parameters(), config.grad_clip)
         optimizer.step()
 
         if (epoch + 1) % config.print_every == 0:
             last_df_mag = torch.sqrt((dfs[-1] ** 2).sum(dim=1)).detach()
-            print("Iteration: {0} Loss_sim: {1:.3e} loss_mse: {2:.3e} loss_J: {3:.3e} loss_df: {4:.3e} df_mean: {5:.3e} df_max: {6:.3e}".format(
+            print("Iteration: {0} Loss_sim: {1:.3e} loss_mse: {2:.3e} loss_wmse: {3:.3e} loss_grad: {4:.3e} loss_J: {5:.3e} loss_df: {6:.3e} df_mean: {7:.3e} df_max: {8:.3e}".format(
                 epoch + 1,
                 loss_sim.item(),
                 loss_mse.item(),
+                loss_wmse.item(),
+                loss_grad.item(),
                 loss_J.item(),
                 loss_df.item(),
                 last_df_mag.mean().item(),
@@ -235,6 +308,9 @@ def select_sequence_window(sequence, metadata, config):
     else:
         selected_indices = np.concatenate([[source_idx], np.delete(np.arange(sequence.shape[0]), source_idx)])
 
+    if config.target_frame_stride > 1:
+        selected_indices = np.concatenate([selected_indices[:1], selected_indices[1::config.target_frame_stride]])
+
     if config.max_target_frames is not None:
         selected_indices = selected_indices[:config.max_target_frames + 1]
 
@@ -305,6 +381,7 @@ if __name__ == '__main__':
     parser.add_argument("--info_dir", type=str, default=None)
     parser.add_argument("--target_after_source", action="store_true", default=True)
     parser.add_argument("--max_target_frames", type=int, default=None)
+    parser.add_argument("--target_frame_stride", type=int, default=1)
     parser.add_argument("--adaptive_time", action="store_true")
     parser.add_argument("--frame_intervals", type=float, nargs="+", default=None)
 
@@ -319,6 +396,14 @@ if __name__ == '__main__':
     parser.add_argument("--smoothing_pass", type=int, default=1)
 
     parser.add_argument("--steps_per_interval", type=int, default=1)
+    parser.add_argument("--integration", type=str, default="ode", choices=["ode", "adaptive_ode", "scaling_squaring"])
+    parser.add_argument("--ode_solver", type=str, default="euler", choices=["euler", "rk4"])
+    parser.add_argument("--ode_checkpoint", action="store_true")
+    parser.add_argument("--adaptive_method", type=str, default="dopri5")
+    parser.add_argument("--adaptive_rtol", type=float, default=1e-3)
+    parser.add_argument("--adaptive_atol", type=float, default=1e-4)
+    parser.add_argument("--adaptive_adjoint", action="store_true")
+    parser.add_argument("--ss_steps", type=int, default=7)
     parser.add_argument("--STEP_SIZE", type=float, default=0.001)
     parser.add_argument("--epoches", type=int, default=300)
     parser.add_argument("--NCC_win", type=int, default=21)
@@ -327,6 +412,10 @@ if __name__ == '__main__':
     parser.add_argument("--lambda_df", type=float, default=0.05)
     parser.add_argument("--lambda_v", type=float, default=0.00005)
     parser.add_argument("--lambda_mse", type=float, default=0.02)
+    parser.add_argument("--lambda_weighted_mse", type=float, default=0.0)
+    parser.add_argument("--lambda_grad", type=float, default=0.0)
+    parser.add_argument("--target_weight_scale", type=float, default=2.0)
+    parser.add_argument("--frame_loss_weight_power", type=float, default=0.0)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--print_every", type=int, default=20)
     parser.add_argument("--device", type=str, default="cuda:0")

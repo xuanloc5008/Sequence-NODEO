@@ -4,3 +4,4 @@ nibabel
 torch
 imageio
 matplotlib
+torchdiffeq
