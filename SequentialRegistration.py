@@ -134,8 +134,60 @@ def load_preprocessed_sequence(path):
         "roi_stop": data["roi_stop"] if "roi_stop" in data else None,
         "original_shape": data["original_shape"] if "original_shape" in data else None,
         "source_path": str(data["source_path"]) if "source_path" in data else None,
+        "ed_frame_index0": int(data["ed_frame_index0"]) if "ed_frame_index0" in data else -1,
+        "es_frame_index0": int(data["es_frame_index0"]) if "es_frame_index0" in data else -1,
     }
     return sequence, metadata
+
+
+def read_acdc_info(source_path):
+    if source_path is None:
+        return {}
+    info_path = os.path.join(os.path.dirname(source_path), "Info.cfg")
+    if not os.path.exists(info_path):
+        return {}
+    info = {}
+    with open(info_path, "r") as f:
+        for line in f:
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            info[key.strip()] = value.strip()
+    return info
+
+
+def metadata_frame_index0(metadata, key):
+    stored_key = "%s_frame_index0" % key.lower()
+    if metadata.get(stored_key, -1) >= 0:
+        return metadata[stored_key]
+    info = read_acdc_info(metadata.get("source_path"))
+    if key in info:
+        return int(info[key]) - 1
+    return -1
+
+
+def select_sequence_window(sequence, metadata, config):
+    if config.source_frame_index is not None:
+        source_idx = config.source_frame_index
+    elif config.source_frame == "ed":
+        source_idx = metadata_frame_index0(metadata, "ED")
+    elif config.source_frame == "es":
+        source_idx = metadata_frame_index0(metadata, "ES")
+    else:
+        source_idx = 0
+
+    if source_idx < 0 or source_idx >= sequence.shape[0]:
+        raise ValueError("Invalid source frame index %s for sequence with %d frames" % (source_idx, sequence.shape[0]))
+
+    if config.target_after_source:
+        selected_indices = np.arange(source_idx, sequence.shape[0])
+    else:
+        selected_indices = np.concatenate([[source_idx], np.delete(np.arange(sequence.shape[0]), source_idx)])
+
+    if selected_indices.size < 2:
+        raise ValueError("Need at least one target frame after source frame %d" % source_idx)
+
+    return sequence[selected_indices], source_idx, selected_indices
 
 
 def main(config):
@@ -149,13 +201,16 @@ def main(config):
     for patient_path in patient_paths:
         sequence, metadata = load_preprocessed_sequence(patient_path)
         patient_id = metadata["patient_id"]
+        sequence, source_idx, selected_indices = select_sequence_window(sequence, metadata, config)
         print("---Sequential NODEO for %s---" % patient_id)
         print("Input preprocessed shape:", sequence.shape, "ROI:", metadata["roi_start"], metadata["roi_stop"])
+        print("Source frame index:", source_idx, "selected original frame indices:", selected_indices.tolist())
         t = time.time()
         result = sequence_registration(config, device, sequence)
         runtime = time.time() - t
         patient_savepath = os.path.join(config.savepath, patient_id)
         save_sequence_result(patient_savepath, result)
+        np.savetxt(os.path.join(patient_savepath, "selected_frame_indices.txt"), selected_indices, fmt="%d")
         if config.gif_dir is not None:
             from VisualizeRegistrationGIF import save_registration_gif
             gif_path = os.path.join(config.gif_dir, "%s_registration.gif" % patient_id)
@@ -165,6 +220,7 @@ def main(config):
                 output=gif_path,
                 slice_index=config.gif_slice,
                 duration=config.gif_duration,
+                frame_indices=selected_indices,
             )
             print("---GIF Saved: %s---" % gif_path)
         print("Best loss: %.6f" % result["loss"])
@@ -177,6 +233,9 @@ if __name__ == '__main__':
     parser.add_argument("--savepath", type=str, default="./result_sequence")
     parser.add_argument("--sequence_patterns", type=str, nargs="+", default=["./preprocessed_sequences/*_sequence.npz"])
     parser.add_argument("--max_patients", type=int, default=None)
+    parser.add_argument("--source_frame", type=str, default="first", choices=["first", "ed", "es"])
+    parser.add_argument("--source_frame_index", type=int, default=None)
+    parser.add_argument("--target_after_source", action="store_true", default=True)
     parser.add_argument("--adaptive_time", action="store_true")
     parser.add_argument("--frame_intervals", type=float, nargs="+", default=None)
 

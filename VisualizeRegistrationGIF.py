@@ -14,8 +14,11 @@ FONT = {
     "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
     "G": ["01111", "10000", "10000", "10111", "10001", "10001", "01111"],
     "I": ["11111", "00100", "00100", "00100", "00100", "00100", "11111"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
     "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
     "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "U": ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
     "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
     "X": ["10001", "01010", "00100", "00100", "00100", "01010", "10001"],
     " ": ["000", "000", "000", "000", "000", "000", "000"],
@@ -62,7 +65,7 @@ def add_label(tile, label):
 def make_frame(source_slice, predicted_slice, fixed_slice, gap=6):
     source, predicted, fixed = scale_to_uint8_stack([source_slice, predicted_slice, fixed_slice])
     tiles = [
-        add_label(source, "TARGET"),
+        add_label(source, "SOURCE"),
         add_label(predicted, "PREDICTED"),
         add_label(fixed, "FIXED"),
     ]
@@ -83,7 +86,7 @@ def load_warped_frames(result_dir):
     return [nib.load(path).get_fdata().astype(np.float32) for path in paths]
 
 
-def save_registration_gif(sequence_npz, result_dir, output, slice_index=None, duration=0.35):
+def save_registration_gif(sequence_npz, result_dir, output, slice_index=None, duration=0.35, frame_indices=None):
     try:
         import imageio.v2 as imageio
     except ImportError as exc:
@@ -94,17 +97,27 @@ def save_registration_gif(sequence_npz, result_dir, output, slice_index=None, du
     if sequence.ndim != 4:
         raise ValueError("Expected sequence shape [T, X, Y, Z], got %s" % (sequence.shape,))
 
+    if frame_indices is None:
+        frame_indices = np.arange(sequence.shape[0])
+    else:
+        frame_indices = np.asarray(frame_indices, dtype=np.int32)
+    if frame_indices.size < 2:
+        raise ValueError("frame_indices must include one source and at least one fixed frame")
+    if np.any(frame_indices < 0) or np.any(frame_indices >= sequence.shape[0]):
+        raise ValueError("frame_indices %s out of range for sequence with %d frames" % (frame_indices.tolist(), sequence.shape[0]))
+
+    selected = sequence[frame_indices]
     warped_frames = load_warped_frames(result_dir)
-    if len(warped_frames) != sequence.shape[0] - 1:
-        raise ValueError("Expected %d warped frames, found %d in %s" % (sequence.shape[0] - 1, len(warped_frames), result_dir))
+    if len(warped_frames) != selected.shape[0] - 1:
+        raise ValueError("Expected %d warped frames, found %d in %s" % (selected.shape[0] - 1, len(warped_frames), result_dir))
 
     if slice_index is None:
-        slice_index = sequence.shape[3] // 2
+        slice_index = selected.shape[3] // 2
 
-    source = sequence[0, :, :, slice_index]
+    source = selected[0, :, :, slice_index]
     gif_frames = []
     for idx, warped in enumerate(warped_frames, start=1):
-        fixed = sequence[idx, :, :, slice_index]
+        fixed = selected[idx, :, :, slice_index]
         predicted = warped[:, :, slice_index]
         gif_frames.append(make_frame(source, predicted, fixed))
 
@@ -114,17 +127,21 @@ def save_registration_gif(sequence_npz, result_dir, output, slice_index=None, du
 
 
 def main(config):
+    frame_indices = config.frame_indices
+    if frame_indices is None and config.frame_indices_file is not None:
+        frame_indices = np.loadtxt(config.frame_indices_file, dtype=np.int32).reshape(-1)
     output, num_frames, slice_index = save_registration_gif(
         sequence_npz=config.sequence_npz,
         result_dir=config.result_dir,
         output=config.output,
         slice_index=config.slice_index,
         duration=config.duration,
+        frame_indices=frame_indices,
     )
     print("Saved GIF:", output)
     print("frames:", num_frames)
     print("z slice:", slice_index)
-    print("columns: TARGET baseline, PREDICTED warped, FIXED frame")
+    print("columns: SOURCE frame, PREDICTED warped, FIXED frame")
 
 
 if __name__ == "__main__":
@@ -134,4 +151,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=str, required=True)
     parser.add_argument("--slice_index", type=int, default=None)
     parser.add_argument("--duration", type=float, default=0.35)
+    parser.add_argument("--frame_indices", type=int, nargs="+", default=None,
+                        help="Original sequence indices used for visualization. First index is source.")
+    parser.add_argument("--frame_indices_file", type=str, default=None,
+                        help="Text file saved by SequentialRegistration.py with selected original frame indices.")
     main(parser.parse_args())
