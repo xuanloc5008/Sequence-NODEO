@@ -87,7 +87,7 @@ class AveragingKernel(torch.nn.Module):
 
 
 class BrainNet(ODEF):
-    def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass, ds, bs):
+    def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass, ds, bs, time_channels=0):
         super(BrainNet, self).__init__()
         padding_mode = 'replicate'
         bias = True
@@ -96,8 +96,9 @@ class BrainNet(ODEF):
         self.img_sz = img_sz
         self.smoothing_kernel = smoothing_kernel
         self.smoothing_pass = smoothing_pass
+        self.time_channels = time_channels
         # self.enc_conv1 = nn.Conv3d(3, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
-        self.enc_conv2 = nn.Conv3d(3, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
+        self.enc_conv2 = nn.Conv3d(3 + self.time_channels, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
         self.enc_conv3 = nn.Conv3d(32, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
         self.enc_conv4 = nn.Conv3d(32, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
         self.enc_conv5 = nn.Conv3d(32, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
@@ -115,11 +116,29 @@ class BrainNet(ODEF):
         else:
             self.sk = GaussianKernel(win=smoothing_win, nsig=0.1)
 
-    def forward(self, x):
+    def _append_time_channels(self, x, t):
+        if self.time_channels == 0:
+            return x
+        if t is None:
+            t = torch.zeros((), dtype=x.dtype, device=x.device)
+        t = torch.as_tensor(t, dtype=x.dtype, device=x.device).reshape(())
+        channels = []
+        if self.time_channels >= 1:
+            channels.append(torch.ones_like(x[:, :1]) * t)
+        if self.time_channels >= 2:
+            channels.append(torch.ones_like(x[:, :1]) * torch.sin(np.pi * t))
+        if self.time_channels >= 3:
+            channels.append(torch.ones_like(x[:, :1]) * torch.cos(np.pi * t))
+        while len(channels) < self.time_channels:
+            channels.append(torch.ones_like(x[:, :1]) * (t ** (len(channels) + 1)))
+        return torch.cat([x] + channels[:self.time_channels], dim=1)
+
+    def forward(self, x, t=None):
 
         imgx = self.img_sz[0]
         imgy = self.img_sz[1]
         imgz = self.img_sz[2]
+        x = self._append_time_channels(x, t)
         # x = self.relu(self.enc_conv1(x))
         x = F.interpolate(x, scale_factor=0.5, mode='trilinear')  # Optional to downsample the image
         x = self.relu(self.enc_conv2(x))
@@ -127,6 +146,7 @@ class BrainNet(ODEF):
         x = self.relu(self.enc_conv4(x))
         x = self.relu(self.enc_conv5(x))
         x = self.enc_conv6(x)
+        x = F.adaptive_avg_pool3d(x, (3, 3, 3))
         x = x.view(-1)
         x = self.relu(self.lin1(x))
         x = self.lin2(x)
@@ -134,6 +154,7 @@ class BrainNet(ODEF):
                    int(math.ceil(imgz / pow(2, self.ds))))
         for _ in range(self.ds):
             x = F.upsample(x, scale_factor=2, mode='trilinear')
+        x = x[:, :, :imgx, :imgy, :imgz]
         # Apply Gaussian/Averaging smoothing
         for _ in range(self.smoothing_pass):
             if self.smoothing_kernel == 'AK':
