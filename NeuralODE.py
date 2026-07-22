@@ -182,3 +182,32 @@ class NeuralODE(nn.Module):
             return z
         else:
             return z[-1]
+
+
+class SequentialNeuralODE(nn.Module):
+    def __init__(self, func, steps_per_interval=1):
+        super(SequentialNeuralODE, self).__init__()
+        assert isinstance(func, ODEF)
+        self.func = func
+        self.steps_per_interval = max(1, int(steps_per_interval))
+
+    def forward(self, z0, frame_times):
+        """
+        Euler integration for sequence-aware registration.
+        The same parameter set is reused across all frame intervals.
+        """
+        frame_times = frame_times.to(z0)
+        z = z0
+        states = [z0]
+        velocities = []
+        for i_t in range(frame_times.size(0) - 1):
+            t0 = frame_times[i_t]
+            t1 = frame_times[i_t + 1]
+            dt = (t1 - t0) / self.steps_per_interval
+            for i_step in range(self.steps_per_interval):
+                t_cur = t0 + dt * i_step
+                v = self.func(z, t_cur)
+                z = z + dt * v
+                velocities.append(v)
+            states.append(z)
+        return torch.stack(states, dim=0), torch.stack(velocities, dim=0)

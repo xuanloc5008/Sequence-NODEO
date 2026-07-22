@@ -3,6 +3,39 @@
 ## Usage
 Run Registration.py
 
+For sequence-aware NODEO on ACDC 4D NIfTI files, first preprocess each raw patient sequence into a cropped normalized sequence file:
+
+```bash
+python PreprocessACDCSequence.py \
+  --acdc_patterns "/Volumes/Transcend/ACDC/database/testing/patient*/patient*_4d.nii.gz" \
+                  "/Volumes/Transcend/ACDC/database/training/patient*/patient*_4d.nii.gz" \
+  --output_dir ./preprocessed_sequences
+```
+
+To test preprocessing on a single 4D NIfTI and visualize the cropped ROI:
+
+```bash
+python PreprocessACDCSequence.py \
+  --single_file "/path/to/patient001_4d.nii.gz" \
+  --output_dir ./preprocessed_sequences_debug \
+  --preview_dir ./previews \
+  --preview_frames 4 \
+  --roi_source labels \
+  --roi_labels 1 2 3
+```
+
+This writes `*_sequence.npz` and `*_roi_preview.png`. In each preview panel, the left image is the original center ROI slice with a red crop box, and the right image is the cropped ROI. For ACDC, `--roi_labels 1 2 3` corresponds to RV, myocardium, and LV. If no `patient*_frame*_gt.nii.gz` mask is found next to the 4D file, preprocessing falls back to foreground cropping.
+
+Then optimize one NODEO parameter set per patient sequence:
+
+```bash
+python SequentialRegistration.py \
+  --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
+  --savepath ./result_sequence
+```
+
+`PreprocessACDCSequence.py` crops an LV/RV/myocardium ROI from ACDC label masks when available, falls back to foreground ROI otherwise, and normalizes each frame. `SequentialRegistration.py` then integrates a time-conditioned velocity field with Euler steps and accumulates the image similarity loss over all follow-up frames.
+
 ## Label Index 
 OASIS: [2, 3, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 24, 28, 41, 42, 43, 46, 47, 49, 50, 51, 52, 53, 54, 60]
 
