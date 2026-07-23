@@ -1,6 +1,7 @@
 import argparse
 import glob
 import os
+import re
 import struct
 import zlib
 
@@ -245,6 +246,37 @@ def frame_index0_from_info(info, key):
     return int(info[key]) - 1
 
 
+def frame_index0_from_label_path(path):
+    match = re.search(r"_frame(\d+)_gt\.nii(?:\.gz)?$", os.path.basename(path))
+    if match is None:
+        return -1
+    return int(match.group(1)) - 1
+
+
+def build_cropped_label_sequence(label_paths, labels_shape, roi_start, roi_stop, max_frames=None):
+    num_frames = labels_shape[-1]
+    if max_frames is not None:
+        num_frames = min(num_frames, max_frames)
+    cropped_shape = tuple(int(roi_stop[i] - roi_start[i]) for i in range(3))
+    label_sequence = np.zeros((num_frames,) + cropped_shape, dtype=np.int16)
+    label_available = np.zeros(num_frames, dtype=bool)
+    slices = tuple(slice(int(roi_start[i]), int(roi_stop[i])) for i in range(3))
+
+    for label_path in label_paths:
+        frame_idx = frame_index0_from_label_path(label_path)
+        if frame_idx < 0 or frame_idx >= num_frames:
+            continue
+        label_data = nib.load(label_path).get_fdata().astype(np.int16)
+        if label_data.ndim == 4:
+            label_data = np.squeeze(label_data)
+        if label_data.ndim != 3:
+            continue
+        label_sequence[frame_idx] = label_data[slices]
+        label_available[frame_idx] = True
+
+    return label_sequence, label_available
+
+
 def main(config):
     if config.single_file is not None:
         patient_paths = [config.single_file]
@@ -271,6 +303,13 @@ def main(config):
             roi_labels=config.roi_labels,
             label_paths=config.label_paths,
         )
+        label_sequence, label_available = build_cropped_label_sequence(
+            label_paths=label_paths,
+            labels_shape=sequence.shape[1:] + (sequence.shape[0],),
+            roi_start=roi_start,
+            roi_stop=roi_stop,
+            max_frames=config.max_frames,
+        )
         output_path = os.path.join(config.output_dir, "%s_sequence.npz" % patient_id)
         np.savez_compressed(
             output_path,
@@ -283,6 +322,8 @@ def main(config):
             roi_source=used_roi_source,
             roi_labels=np.asarray(config.roi_labels, dtype=np.int32),
             label_paths=np.asarray(label_paths),
+            labels=label_sequence,
+            label_available=label_available,
             ed_frame_index0=np.asarray(frame_index0_from_info(acdc_info, "ED"), dtype=np.int32),
             es_frame_index0=np.asarray(frame_index0_from_info(acdc_info, "ES"), dtype=np.int32),
         )

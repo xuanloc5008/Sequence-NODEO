@@ -36,6 +36,25 @@ python SequentialRegistration.py \
 ```
 
 `PreprocessACDCSequence.py` crops an LV/RV/myocardium ROI from ACDC label masks when available, falls back to foreground ROI otherwise, and normalizes each frame. `SequentialRegistration.py` then integrates a time-conditioned velocity field with Euler steps and accumulates the image similarity loss over all follow-up frames.
+When ACDC ground-truth masks are available next to the 4D file, preprocessing also stores cropped labels and label availability in the `.npz` file.
+
+Sequential registration now keeps the 3D pipeline while supporting:
+
+- adjoint/checkpointed sequential optimization by default; pass `--no_adjoint` to keep the full autograd graph for debugging
+- `--ode_solver Euler` or `--ode_solver RK`
+- `--network conv`, `--network brainnet`, or `--network mlp` for the per-voxel MLP velocity parameterization described in the paper
+- label propagation/evaluation outputs when labels exist in the preprocessed `.npz`: `warped_labels_sequence.nii.gz`, `label_metrics.csv`, and `jacobian_metrics.csv`
+
+Example using RK and the per-voxel MLP:
+
+```bash
+python SequentialRegistration.py \
+  --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
+  --savepath ./result_sequence_mlp_rk \
+  --network mlp \
+  --ode_solver RK \
+  --steps_per_interval 4
+```
 
 To create a GIF after registration has already finished:
 

@@ -87,11 +87,14 @@ def JacboianDet(J):
     Jdet = Jdet0 - Jdet1 + Jdet2
     return Jdet
 
-def neg_Jdet_loss(J):
+def neg_Jdet_loss(J, eps=1e-6):
     Jdet = JacboianDet(J)
-    neg_Jdet = -1.0 * (Jdet - 0.5)
-    selected_neg_Jdet = F.relu(neg_Jdet)
+    selected_neg_Jdet = F.relu(-(Jdet + eps))
     return torch.mean(selected_neg_Jdet ** 2)
+
+def jacobian_volume_loss(J):
+    Jdet = JacboianDet(J)
+    return torch.mean(torch.abs(torch.abs(Jdet) - 1.0))
 
 def smoothloss_loss(df):
     return (((df[:, :, 1:, :, :] - df[:, :, :-1, :, :]) ** 2).mean() + \
@@ -104,4 +107,3 @@ def magnitude_loss(all_v):
     all_v_z_2 = all_v[:, :, 2, :, :, :] * all_v[:, :, 2, :, :, :]
     all_v_magnitude = torch.mean(all_v_x_2 + all_v_y_2 + all_v_z_2)
     return all_v_magnitude
-

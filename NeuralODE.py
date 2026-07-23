@@ -41,6 +41,47 @@ def Euler(z0, n_steps, f, step_size):
         z = z + step_size * f(z)
     return z
 
+def _call_func(func, z, t):
+    try:
+        return func(z, t)
+    except TypeError:
+        return func(z)
+
+
+def Euler_time(z0, t0, t1, steps, func, step_size, return_velocities=False):
+    z = z0
+    velocities = []
+    dt = (t1 - t0) / steps
+    for i_step in range(steps):
+        t_cur = t0 + dt * i_step
+        v = _call_func(func, z, t_cur)
+        z = z + step_size * dt * v
+        if return_velocities:
+            velocities.append(v)
+    if return_velocities:
+        return z, velocities
+    return z
+
+
+def RK_time(z0, t0, t1, steps, func, step_size, return_velocities=False):
+    z = z0
+    velocities = []
+    dt = (t1 - t0) / steps
+    h = step_size * dt
+    for i_step in range(steps):
+        t_cur = t0 + dt * i_step
+        k1 = _call_func(func, z, t_cur)
+        k2 = _call_func(func, z + 0.5 * h * k1, t_cur + 0.5 * dt)
+        k3 = _call_func(func, z + 0.5 * h * k2, t_cur + 0.5 * dt)
+        k4 = _call_func(func, z + h * k3, t_cur + dt)
+        v = (k1 + 2 * k2 + 2 * k3 + k4) / 6.0
+        z = z + h * v
+        if return_velocities:
+            velocities.append(v)
+    if return_velocities:
+        return z, velocities
+    return z
+
 class ODEF(nn.Module):
     def forward_with_grad(self, z, grad_outputs):
         """Compute f and a df/dz, a df/dp, a df/dt"""
@@ -184,31 +225,111 @@ class NeuralODE(nn.Module):
             return z[-1]
 
 
+class SequentialODEAdjoint(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z0, frame_times, flat_parameters, func, ode_solve, steps_per_interval, step_size):
+        assert isinstance(func, ODEF)
+        time_len = frame_times.size(0)
+
+        with torch.no_grad():
+            z = torch.zeros(time_len, *z0.size()).to(z0)
+            z[0] = z0
+            z_i = z0
+            for i_t in range(time_len - 1):
+                z_i = ode_solve(z_i, frame_times[i_t], frame_times[i_t + 1], steps_per_interval, func, step_size)
+                z[i_t + 1] = z_i
+
+        ctx.func = func
+        ctx.ode_solve = ode_solve
+        ctx.steps_per_interval = steps_per_interval
+        ctx.step_size = step_size
+        ctx.save_for_backward(frame_times, z, flat_parameters)
+        return z
+
+    @staticmethod
+    def backward(ctx, dLdz):
+        func = ctx.func
+        ode_solve = ctx.ode_solve
+        steps_per_interval = ctx.steps_per_interval
+        step_size = ctx.step_size
+        frame_times, z, flat_parameters = ctx.saved_tensors
+        params = tuple(func.parameters())
+        adj_z = dLdz[-1]
+        adj_p = [torch.zeros_like(p) for p in params]
+
+        for i_t in range(frame_times.size(0) - 2, -1, -1):
+            z_start = z[i_t].detach().requires_grad_(True)
+            with torch.enable_grad():
+                z_end = ode_solve(
+                    z_start,
+                    frame_times[i_t],
+                    frame_times[i_t + 1],
+                    steps_per_interval,
+                    func,
+                    step_size,
+                )
+            grads = torch.autograd.grad(
+                z_end,
+                (z_start,) + params,
+                grad_outputs=adj_z,
+                allow_unused=True,
+                retain_graph=False,
+            )
+            adj_z = grads[0] if grads[0] is not None else torch.zeros_like(z_start)
+            for i_param, grad in enumerate(grads[1:]):
+                if grad is not None:
+                    adj_p[i_param] = adj_p[i_param] + grad
+            adj_z = adj_z + dLdz[i_t]
+
+        flat_grad = torch.cat([g.flatten() for g in adj_p]).to(flat_parameters)
+        return adj_z, None, flat_grad, None, None, None, None
+
+
 class SequentialNeuralODE(nn.Module):
-    def __init__(self, func, steps_per_interval=1, step_size=0.001):
+    def __init__(self, func, steps_per_interval=1, step_size=0.001, ode_solve='Euler', use_adjoint=True):
         super(SequentialNeuralODE, self).__init__()
         assert isinstance(func, ODEF)
         self.func = func
         self.steps_per_interval = max(1, int(steps_per_interval))
         self.step_size = step_size
+        self.ode_solve_name = ode_solve
+        self.ode_solve = Euler_time if ode_solve == 'Euler' else RK_time
+        self.use_adjoint = use_adjoint
 
     def forward(self, z0, frame_times):
         """
-        Euler integration for sequence-aware registration.
+        Sequence-aware ODE registration over all observation times.
         The same parameter set is reused across all frame intervals.
         """
         frame_times = frame_times.to(z0)
+        if self.use_adjoint:
+            states = SequentialODEAdjoint.apply(
+                z0,
+                frame_times,
+                self.func.flatten_parameters(),
+                self.func,
+                self.ode_solve,
+                self.steps_per_interval,
+                self.step_size,
+            )
+            velocities = (states[1:] - states[:-1]) / (frame_times[1:] - frame_times[:-1]).view(-1, 1, 1, 1, 1, 1)
+            return states, velocities
+
         z = z0
         states = [z0]
         velocities = []
         for i_t in range(frame_times.size(0) - 1):
             t0 = frame_times[i_t]
             t1 = frame_times[i_t + 1]
-            dt = (t1 - t0) / self.steps_per_interval
-            for i_step in range(self.steps_per_interval):
-                t_cur = t0 + dt * i_step
-                v = self.func(z, t_cur)
-                z = z + self.step_size * dt * v
-                velocities.append(v)
+            z, interval_velocities = self.ode_solve(
+                z,
+                t0,
+                t1,
+                self.steps_per_interval,
+                self.func,
+                self.step_size,
+                return_velocities=True,
+            )
+            velocities.extend(interval_velocities)
             states.append(z)
         return torch.stack(states, dim=0), torch.stack(velocities, dim=0)
