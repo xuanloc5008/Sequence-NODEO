@@ -155,6 +155,37 @@ def save_sequence_result(savepath, result):
         save_nii(warped.detach().cpu().numpy(), os.path.join(savepath, "warped_t%03d.nii.gz" % (i + 1)))
 
 
+def save_per_frame_metrics(config, device, sequence, result, selected_indices, savepath):
+    loss_ncc = NCC(win=fit_ncc_window(config.NCC_win, sequence.shape[1:]))
+    rows = []
+    for i, target_idx in enumerate(selected_indices[1:]):
+        warped = result["warped"][i:i + 1].unsqueeze(1).to(device).float()
+        target = torch.from_numpy(sequence[i + 1:i + 2]).to(device).float().unsqueeze(1)
+        df = result["dfs"][i:i + 1]
+        df_mag = torch.sqrt((df ** 2).sum(dim=1))
+        jdet = JacboianDet(result["dfs_with_grid"][i:i + 1]).detach()
+        rows.append([
+            int(i + 1),
+            int(target_idx),
+            float(loss_ncc(warped, target).item()),
+            float(torch.mean((warped - target) ** 2).item()),
+            float((jdet < 0).float().mean().item()),
+            float(jacobian_volume_loss(result["dfs_with_grid"][i:i + 1]).item()),
+            float(df_mag.mean().item()),
+            float(df_mag.max().item()),
+        ])
+
+    output = os.path.join(savepath, "per_frame_metrics.csv")
+    np.savetxt(
+        output,
+        np.asarray(rows, dtype=np.float64),
+        delimiter=",",
+        header="step,target_frame_index,ncc_loss,mse,negative_jacobian_ratio,mean_abs_abs_jdet_minus_1,df_mean,df_max",
+        comments="",
+    )
+    return output
+
+
 def dice_score(pred, target, label):
     pred_mask = pred == label
     target_mask = target == label
@@ -250,6 +281,28 @@ def iter_patient_paths(patterns):
     for pattern in patterns:
         paths.extend(glob.glob(pattern))
     return sorted(set(paths))
+
+
+def patient_id_from_sequence_path(path):
+    name = os.path.basename(path)
+    if name.endswith("_sequence.npz"):
+        return name[:-len("_sequence.npz")]
+    return os.path.splitext(name)[0]
+
+
+def filter_patient_paths(paths, patient_ids=None):
+    if not patient_ids:
+        return paths
+    wanted = set(patient_ids)
+    selected = []
+    for path in paths:
+        patient_id = patient_id_from_sequence_path(path)
+        if patient_id in wanted or os.path.basename(path) in wanted:
+            selected.append(path)
+    missing = sorted(wanted - {patient_id_from_sequence_path(path) for path in selected} - {os.path.basename(path) for path in selected})
+    if missing:
+        raise FileNotFoundError("Requested patient ids not found in sequence_patterns: %s" % ", ".join(missing))
+    return selected
 
 
 def load_preprocessed_sequence(path):
@@ -353,6 +406,7 @@ def select_sequence_window(sequence, metadata, config):
 def main(config):
     device = torch.device(config.device)
     patient_paths = iter_patient_paths(config.sequence_patterns)
+    patient_paths = filter_patient_paths(patient_paths, patient_ids=config.patient_ids)
     if config.max_patients is not None:
         patient_paths = patient_paths[:config.max_patients]
     if len(patient_paths) == 0:
@@ -371,6 +425,9 @@ def main(config):
         patient_savepath = os.path.join(config.savepath, patient_id)
         save_sequence_result(patient_savepath, result)
         np.savetxt(os.path.join(patient_savepath, "selected_frame_indices.txt"), selected_indices, fmt="%d")
+        if config.per_frame_eval:
+            metrics_path = save_per_frame_metrics(config, device, sequence, result, selected_indices, patient_savepath)
+            print("---Per-frame metrics saved: %s---" % metrics_path)
         if "labels" in metadata:
             evaluate_sequence_labels(
                 config,
@@ -393,6 +450,19 @@ def main(config):
                 frame_indices=selected_indices,
             )
             print("---GIF Saved: %s---" % gif_path)
+        if config.save_motion_gif:
+            from VisualizeRegistrationGIF import save_registration_gif
+            gif_dir = config.motion_gif_dir if config.motion_gif_dir is not None else patient_savepath
+            gif_path = os.path.join(gif_dir, "%s_motion.gif" % patient_id)
+            save_registration_gif(
+                sequence_npz=patient_path,
+                result_dir=patient_savepath,
+                output=gif_path,
+                slice_index=config.motion_gif_slice,
+                duration=config.gif_duration,
+                frame_indices=selected_indices,
+            )
+            print("---Motion GIF Saved: %s---" % gif_path)
         if config.panel_dir is not None:
             from VisualizeRegistrationPanel import save_registration_panels
             panel_savepath = os.path.join(config.panel_dir, patient_id)
@@ -414,6 +484,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument("--savepath", type=str, default="./result_sequence")
     parser.add_argument("--sequence_patterns", type=str, nargs="+", default=["./preprocessed_sequences/*_sequence.npz"])
+    parser.add_argument("--patient_ids", type=str, nargs="+", default=None,
+                        help="Run only selected patients, e.g. --patient_ids patient001 patient014.")
     parser.add_argument("--max_patients", type=int, default=None)
     parser.add_argument("--source_frame", type=str, default="first", choices=["first", "ed", "es"])
     parser.add_argument("--source_frame_index", type=int, default=None)
@@ -428,35 +500,39 @@ if __name__ == '__main__':
     parser.add_argument("--bs", type=int, default=16)
     parser.add_argument("--network", type=str, default="conv", choices=["conv", "brainnet", "mlp"])
     parser.add_argument("--base_channels", type=int, default=16)
-    parser.add_argument("--mlp_hidden_channels", type=int, default=128)
+    parser.add_argument("--mlp_hidden_channels", type=int, default=256)
     parser.add_argument("--mlp_hidden_layers", type=int, default=4)
     parser.add_argument("--mlp_chunk_size", type=int, default=262144)
-    parser.add_argument("--velocity_scale", type=float, default=1.0)
+    parser.add_argument("--velocity_scale", type=float, default=0.7)
     parser.add_argument("--time_channels", type=int, default=3)
     parser.add_argument("--smoothing_kernel", type=str, default="AK")
     parser.add_argument("--smoothing_win", type=int, default=5)
     parser.add_argument("--smoothing_pass", type=int, default=1)
 
-    parser.add_argument("--steps_per_interval", type=int, default=1)
+    parser.add_argument("--steps_per_interval", type=int, default=8)
     parser.add_argument("--ode_solver", type=str, default="Euler", choices=["Euler", "RK"])
     parser.add_argument("--no_adjoint", action="store_true")
     parser.add_argument("--STEP_SIZE", type=float, default=0.001)
-    parser.add_argument("--epoches", type=int, default=300)
+    parser.add_argument("--epoches", type=int, default=500)
     parser.add_argument("--NCC_win", type=int, default=21)
     parser.add_argument("--lr", type=float, default=0.005)
-    parser.add_argument("--lambda_J", type=float, default=2.5)
-    parser.add_argument("--lambda_df", type=float, default=0.05)
+    parser.add_argument("--lambda_J", type=float, default=3.5)
+    parser.add_argument("--lambda_df", type=float, default=0.1)
     parser.add_argument("--lambda_v", type=float, default=0.00005)
-    parser.add_argument("--lambda_mse", type=float, default=0.02)
+    parser.add_argument("--lambda_mse", type=float, default=0.000005)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--print_every", type=int, default=20)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--gif_dir", type=str, default=None)
     parser.add_argument("--gif_slice", type=int, default=None)
     parser.add_argument("--gif_duration", type=float, default=0.35)
+    parser.add_argument("--save_motion_gif", action="store_true")
+    parser.add_argument("--motion_gif_dir", type=str, default=None)
+    parser.add_argument("--motion_gif_slice", type=int, default=None)
     parser.add_argument("--panel_dir", type=str, default=None)
     parser.add_argument("--panel_slice", type=int, default=None)
     parser.add_argument("--max_panels", type=int, default=None)
     parser.add_argument("--eval_labels", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--per_frame_eval", action="store_true")
 
     main(parser.parse_args())
