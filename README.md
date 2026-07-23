@@ -60,6 +60,34 @@ python SequentialRegistration.py \
 
 The sequential defaults are tuned for larger cardiac motion: `--steps_per_interval 6`, `--velocity_scale 0.5`, `--mlp_hidden_channels 192`, and `--lambda_df 0.1`. For a heavier run, override with `--steps_per_interval 8 --mlp_hidden_channels 256`.
 
+For faster convergence, use the built-in multi-stage curriculum. It trains coarse motion first, then refines on more frames, then polishes on the full sequence:
+
+```bash
+python SequentialRegistration.py \
+  --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
+  --savepath ./result_sequence_multistage \
+  --patient_ids patient101 \
+  --network mlp \
+  --multi_stage \
+  --per_frame_eval \
+  --save_motion_gif \
+  --save_checkpoints
+```
+
+Default stages are:
+
+```text
+coarse: epochs=200 lr=0.005  steps=4 solver=Euler targets=10 velocity_scale=0.7 lambda_df=0.05 lambda_J=2.5
+refine: epochs=300 lr=0.003  steps=6 solver=RK    targets=20 velocity_scale=0.6 lambda_df=0.1  lambda_J=3.0
+polish: epochs=300 lr=0.0015 steps=8 solver=RK    targets=all velocity_scale=0.6 lambda_df=0.2  lambda_J=3.5
+```
+
+Override any stage list with matching positional values, for example:
+
+```bash
+--stage_epoches 150 250 250 --stage_max_target_frames 8 20 -1
+```
+
 For an already-finished run, evaluate each saved target frame and create the motion GIF without retraining:
 
 ```bash
