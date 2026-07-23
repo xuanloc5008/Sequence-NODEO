@@ -51,9 +51,22 @@ Example using RK and the per-voxel MLP:
 python SequentialRegistration.py \
   --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
   --savepath ./result_sequence_mlp_rk \
+  --patient_ids patient001 \
   --network mlp \
   --ode_solver RK \
-  --steps_per_interval 4
+  --per_frame_eval \
+  --save_motion_gif
+```
+
+The sequential defaults are tuned for larger cardiac motion: `--steps_per_interval 6`, `--velocity_scale 0.5`, `--mlp_hidden_channels 192`, and `--lambda_df 0.1`. For a heavier run, override with `--steps_per_interval 8 --mlp_hidden_channels 256`.
+
+For an already-finished run, evaluate each saved target frame and create the motion GIF without retraining:
+
+```bash
+python EvaluateSequenceResults.py \
+  --sequence_npz "./preprocessed_sequences/patient001_sequence.npz" \
+  --result_dir "./result_sequence_mlp_rk/patient001" \
+  --save_motion_gif
 ```
 
 To create a GIF after registration has already finished:
