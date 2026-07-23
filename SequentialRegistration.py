@@ -5,9 +5,10 @@ import time
 
 import numpy as np
 import torch
+from scipy import ndimage
 
-from Loss import NCC, magnitude_loss, neg_Jdet_loss, smoothloss_loss
-from Network import BrainNet, ConvTimeNet
+from Loss import NCC, JacboianDet, jacobian_volume_loss, magnitude_loss, neg_Jdet_loss, smoothloss_loss
+from Network import BrainNet, ConvTimeNet, PerVoxelMLPNet
 from NeuralODE import SequentialNeuralODE
 from Utils import SpatialTransformer, generate_grid3D_tensor, save_nii
 
@@ -44,6 +45,16 @@ def sequence_registration(config, device, sequence):
                               time_channels=config.time_channels,
                               base_channels=config.base_channels,
                               velocity_scale=config.velocity_scale).to(device)
+    elif config.network == "mlp":
+        network = PerVoxelMLPNet(img_sz=im_shape,
+                                 smoothing_kernel=config.smoothing_kernel,
+                                 smoothing_win=config.smoothing_win,
+                                 smoothing_pass=config.smoothing_pass,
+                                 time_channels=config.time_channels,
+                                 hidden_channels=config.mlp_hidden_channels,
+                                 hidden_layers=config.mlp_hidden_layers,
+                                 velocity_scale=config.velocity_scale,
+                                 chunk_size=config.mlp_chunk_size).to(device)
     else:
         network = BrainNet(img_sz=im_shape,
                            smoothing_kernel=config.smoothing_kernel,
@@ -57,6 +68,8 @@ def sequence_registration(config, device, sequence):
         network,
         steps_per_interval=config.steps_per_interval,
         step_size=config.STEP_SIZE,
+        ode_solve=config.ode_solver,
+        use_adjoint=not config.no_adjoint,
     ).to(device)
     optimizer = torch.optim.Adam(ode_train.parameters(), lr=config.lr, amsgrad=True)
     loss_NCC = NCC(win=fit_ncc_window(config.NCC_win, im_shape))
@@ -142,6 +155,96 @@ def save_sequence_result(savepath, result):
         save_nii(warped.detach().cpu().numpy(), os.path.join(savepath, "warped_t%03d.nii.gz" % (i + 1)))
 
 
+def dice_score(pred, target, label):
+    pred_mask = pred == label
+    target_mask = target == label
+    denom = pred_mask.sum() + target_mask.sum()
+    if denom == 0:
+        return np.nan
+    return 2.0 * np.logical_and(pred_mask, target_mask).sum() / denom
+
+
+def surface_mask(mask):
+    if not np.any(mask):
+        return mask
+    eroded = ndimage.binary_erosion(mask, structure=np.ones((3, 3, 3)), border_value=0)
+    return np.logical_and(mask, np.logical_not(eroded))
+
+
+def mean_contour_distance(pred, target, label, spacing=(1.0, 1.0, 1.0)):
+    pred_surface = surface_mask(pred == label)
+    target_surface = surface_mask(target == label)
+    if not np.any(pred_surface) or not np.any(target_surface):
+        return np.nan
+    dist_to_target = ndimage.distance_transform_edt(np.logical_not(target_surface), sampling=spacing)
+    dist_to_pred = ndimage.distance_transform_edt(np.logical_not(pred_surface), sampling=spacing)
+    return 0.5 * (dist_to_target[pred_surface].mean() + dist_to_pred[target_surface].mean())
+
+
+def warp_label_sequence(device, source_label, dfs):
+    source = torch.from_numpy(source_label).to(device).float().unsqueeze(0).unsqueeze(0)
+    st_label = SpatialTransformer(source_label.shape, mode='nearest').to(device)
+    warped = []
+    with torch.no_grad():
+        for i in range(dfs.size(0)):
+            warped_label = st_label(source, dfs[i:i + 1], return_phi=False)
+            warped.append(warped_label.squeeze().detach().cpu().numpy().round().astype(np.int16))
+    return np.stack(warped, axis=0)
+
+
+def evaluate_sequence_labels(config, device, result, labels, label_available, selected_indices, savepath):
+    source_original_idx = int(selected_indices[0])
+    if source_original_idx >= labels.shape[0] or not label_available[source_original_idx]:
+        print("Label evaluation skipped: source frame has no label.")
+        return
+
+    warped_labels = warp_label_sequence(device, labels[source_original_idx], result["dfs"])
+    save_nii(warped_labels.astype(np.int16), os.path.join(savepath, "warped_labels_sequence.nii.gz"))
+
+    metric_rows = []
+    eval_labels = config.eval_labels
+    for local_idx, target_original_idx in enumerate(selected_indices[1:]):
+        if target_original_idx >= labels.shape[0] or not label_available[target_original_idx]:
+            continue
+        pred = warped_labels[local_idx]
+        target = labels[target_original_idx]
+        for label in eval_labels:
+            metric_rows.append([
+                int(target_original_idx),
+                int(label),
+                dice_score(pred, target, label),
+                mean_contour_distance(pred, target, label),
+            ])
+
+    if len(metric_rows) > 0:
+        metrics = np.asarray(metric_rows, dtype=np.float64)
+        np.savetxt(
+            os.path.join(savepath, "label_metrics.csv"),
+            metrics,
+            delimiter=",",
+            header="frame_index,label,dice,mcd_vox",
+            comments="",
+        )
+        print("Label Dice mean: %.4f MCD mean: %.4f" % (
+            np.nanmean(metrics[:, 2]),
+            np.nanmean(metrics[:, 3]),
+        ))
+
+    jacobian_rows = []
+    for i in range(result["dfs_with_grid"].size(0)):
+        jdet = JacboianDet(result["dfs_with_grid"][i:i + 1]).detach()
+        neg_ratio = (jdet < 0).float().mean().item()
+        jvol = jacobian_volume_loss(result["dfs_with_grid"][i:i + 1]).item()
+        jacobian_rows.append([int(selected_indices[i + 1]), neg_ratio, jvol])
+    np.savetxt(
+        os.path.join(savepath, "jacobian_metrics.csv"),
+        np.asarray(jacobian_rows, dtype=np.float64),
+        delimiter=",",
+        header="frame_index,negative_jacobian_ratio,mean_abs_abs_jdet_minus_1",
+        comments="",
+    )
+
+
 def iter_patient_paths(patterns):
     paths = []
     for pattern in patterns:
@@ -164,6 +267,9 @@ def load_preprocessed_sequence(path):
         "ed_frame_index0": int(data["ed_frame_index0"]) if "ed_frame_index0" in data else -1,
         "es_frame_index0": int(data["es_frame_index0"]) if "es_frame_index0" in data else -1,
     }
+    if "labels" in data and "label_available" in data:
+        metadata["labels"] = data["labels"].astype(np.int16)
+        metadata["label_available"] = data["label_available"].astype(bool)
     return sequence, metadata
 
 
@@ -265,6 +371,16 @@ def main(config):
         patient_savepath = os.path.join(config.savepath, patient_id)
         save_sequence_result(patient_savepath, result)
         np.savetxt(os.path.join(patient_savepath, "selected_frame_indices.txt"), selected_indices, fmt="%d")
+        if "labels" in metadata:
+            evaluate_sequence_labels(
+                config,
+                device,
+                result,
+                metadata["labels"],
+                metadata["label_available"],
+                selected_indices,
+                patient_savepath,
+            )
         if config.gif_dir is not None:
             from VisualizeRegistrationGIF import save_registration_gif
             gif_path = os.path.join(config.gif_dir, "%s_registration.gif" % patient_id)
@@ -310,8 +426,11 @@ if __name__ == '__main__':
 
     parser.add_argument("--ds", type=int, default=2)
     parser.add_argument("--bs", type=int, default=16)
-    parser.add_argument("--network", type=str, default="conv", choices=["conv", "brainnet"])
+    parser.add_argument("--network", type=str, default="conv", choices=["conv", "brainnet", "mlp"])
     parser.add_argument("--base_channels", type=int, default=16)
+    parser.add_argument("--mlp_hidden_channels", type=int, default=128)
+    parser.add_argument("--mlp_hidden_layers", type=int, default=4)
+    parser.add_argument("--mlp_chunk_size", type=int, default=262144)
     parser.add_argument("--velocity_scale", type=float, default=1.0)
     parser.add_argument("--time_channels", type=int, default=3)
     parser.add_argument("--smoothing_kernel", type=str, default="AK")
@@ -319,6 +438,8 @@ if __name__ == '__main__':
     parser.add_argument("--smoothing_pass", type=int, default=1)
 
     parser.add_argument("--steps_per_interval", type=int, default=1)
+    parser.add_argument("--ode_solver", type=str, default="Euler", choices=["Euler", "RK"])
+    parser.add_argument("--no_adjoint", action="store_true")
     parser.add_argument("--STEP_SIZE", type=float, default=0.001)
     parser.add_argument("--epoches", type=int, default=300)
     parser.add_argument("--NCC_win", type=int, default=21)
@@ -336,5 +457,6 @@ if __name__ == '__main__':
     parser.add_argument("--panel_dir", type=str, default=None)
     parser.add_argument("--panel_slice", type=int, default=None)
     parser.add_argument("--max_panels", type=int, default=None)
+    parser.add_argument("--eval_labels", type=int, nargs="+", default=[1, 2, 3])
 
     main(parser.parse_args())

@@ -17,7 +17,7 @@ class SpatialTransformer(nn.Module):
 
         # create sampling grid
         vectors = [torch.arange(0, s) for s in size]
-        grids = torch.meshgrid(vectors)
+        grids = torch.meshgrid(vectors, indexing='ij')
         grid = torch.stack(grids)
         grid = torch.unsqueeze(grid, 0)
         grid = grid.type(torch.FloatTensor)
@@ -66,7 +66,7 @@ def generate_grid3D_tensor(shape):
     x_grid = torch.linspace(-1., 1., shape[0])
     y_grid = torch.linspace(-1., 1., shape[1])
     z_grid = torch.linspace(-1., 1., shape[2])
-    x_grid, y_grid, z_grid = torch.meshgrid(x_grid, y_grid, z_grid)
+    x_grid, y_grid, z_grid = torch.meshgrid(x_grid, y_grid, z_grid, indexing='ij')
 
     # Note that default the dimension in the grid is reversed:
     # z, y, x
@@ -84,5 +84,4 @@ def dice(array1, array2, labels):
         bottom = np.maximum(bottom, np.finfo(float).eps)  # add epsilon
         dicem[idx] = top / bottom
     return dicem
-
 

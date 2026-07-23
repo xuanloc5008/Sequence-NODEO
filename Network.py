@@ -245,3 +245,72 @@ class ConvTimeNet(ODEF):
                 v_z = self.sk(v[:, 2, :, :, :].unsqueeze(1))
                 v = torch.cat([v_x, v_y, v_z], 1)
         return v
+
+
+class PerVoxelMLPNet(ODEF):
+    def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass,
+                 time_channels=3, hidden_channels=128, hidden_layers=4,
+                 velocity_scale=1.0, chunk_size=262144):
+        super(PerVoxelMLPNet, self).__init__()
+        self.img_sz = img_sz
+        self.time_channels = time_channels
+        self.smoothing_kernel = smoothing_kernel
+        self.smoothing_pass = smoothing_pass
+        self.velocity_scale = velocity_scale
+        self.chunk_size = chunk_size
+
+        layers = []
+        in_features = 3 + self.time_channels
+        for i_layer in range(hidden_layers):
+            layers.append(nn.Linear(in_features if i_layer == 0 else hidden_channels, hidden_channels))
+            layers.append(nn.SiLU())
+        layers.append(nn.Linear(hidden_channels, 3))
+        self.mlp = nn.Sequential(*layers)
+
+        if self.smoothing_kernel == 'AK':
+            self.sk = AveragingKernel(win=smoothing_win)
+        else:
+            self.sk = GaussianKernel(win=smoothing_win, nsig=0.1)
+
+    def _time_features(self, num_points, t, dtype, device):
+        if self.time_channels == 0:
+            return None
+        if t is None:
+            t = torch.zeros((), dtype=dtype, device=device)
+        t = torch.as_tensor(t, dtype=dtype, device=device).reshape(())
+        features = []
+        if self.time_channels >= 1:
+            features.append(torch.ones(num_points, 1, dtype=dtype, device=device) * t)
+        if self.time_channels >= 2:
+            features.append(torch.ones(num_points, 1, dtype=dtype, device=device) * torch.sin(t))
+        if self.time_channels >= 3:
+            features.append(torch.ones(num_points, 1, dtype=dtype, device=device) * torch.cos(t))
+        while len(features) < self.time_channels:
+            features.append(torch.ones(num_points, 1, dtype=dtype, device=device) * (t ** (len(features) + 1)))
+        return torch.cat(features[:self.time_channels], dim=1)
+
+    def _smooth_velocity(self, v):
+        for _ in range(self.smoothing_pass):
+            if self.smoothing_kernel == 'AK':
+                v = self.sk(v)
+            else:
+                v_x = self.sk(v[:, 0, :, :, :].unsqueeze(1))
+                v_y = self.sk(v[:, 1, :, :, :].unsqueeze(1))
+                v_z = self.sk(v[:, 2, :, :, :].unsqueeze(1))
+                v = torch.cat([v_x, v_y, v_z], 1)
+        return v
+
+    def forward(self, x, t=None):
+        batch, channels, imgx, imgy, imgz = x.shape
+        points = x.permute(0, 2, 3, 4, 1).reshape(-1, channels)
+        t_features = self._time_features(points.size(0), t, points.dtype, points.device)
+        if t_features is not None:
+            points = torch.cat([points, t_features], dim=1)
+
+        chunks = []
+        for start in range(0, points.size(0), self.chunk_size):
+            chunks.append(self.mlp(points[start:start + self.chunk_size]))
+        v = torch.cat(chunks, dim=0)
+        v = v.view(batch, imgx, imgy, imgz, 3).permute(0, 4, 1, 2, 3)
+        v = v[:, :, :self.img_sz[0], :self.img_sz[1], :self.img_sz[2]]
+        return self._smooth_velocity(v * self.velocity_scale)
