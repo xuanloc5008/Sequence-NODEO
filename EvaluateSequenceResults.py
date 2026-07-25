@@ -39,6 +39,10 @@ def load_displacement_fields(result_dir):
     return torch.stack(fields, dim=0)
 
 
+def has_displacement_fields(result_dir):
+    return len(glob.glob(os.path.join(result_dir, "df_t*.nii.gz"))) > 0
+
+
 def load_warped_sequence(result_dir):
     paths = sorted(glob.glob(os.path.join(result_dir, "warped_t*.nii.gz")))
     if len(paths) == 0:
@@ -76,31 +80,36 @@ def main(config):
         selected_indices = np.arange(sequence.shape[0])
     selected_sequence = sequence[selected_indices]
 
-    dfs = load_displacement_fields(config.result_dir)
     warped = load_warped_sequence(config.result_dir)
-    if dfs.size(0) != selected_sequence.shape[0] - 1:
-        raise ValueError("Expected %d df files, found %d" % (selected_sequence.shape[0] - 1, dfs.size(0)))
     if warped.size(0) != selected_sequence.shape[0] - 1:
         raise ValueError("Expected %d warped files, found %d" % (selected_sequence.shape[0] - 1, warped.size(0)))
 
-    result = {
-        "dfs": dfs,
-        "dfs_with_grid": reconstruct_normalized_phi(device, tuple(selected_sequence.shape[1:]), dfs),
-        "warped": warped,
-    }
-    metrics_path = save_per_frame_metrics(config, device, selected_sequence, result, selected_indices, config.result_dir)
-    print("Saved per-frame metrics:", metrics_path)
+    if has_displacement_fields(config.result_dir):
+        dfs = load_displacement_fields(config.result_dir)
+        if dfs.size(0) != selected_sequence.shape[0] - 1:
+            raise ValueError("Expected %d df files, found %d" % (selected_sequence.shape[0] - 1, dfs.size(0)))
 
-    if "labels" in data and "label_available" in data:
-        evaluate_sequence_labels(
-            config,
-            device,
-            result,
-            data["labels"].astype(np.int16),
-            data["label_available"].astype(bool),
-            selected_indices,
-            config.result_dir,
-        )
+        result = {
+            "dfs": dfs,
+            "dfs_with_grid": reconstruct_normalized_phi(device, tuple(selected_sequence.shape[1:]), dfs),
+            "warped": warped,
+        }
+        metrics_path = save_per_frame_metrics(config, device, selected_sequence, result, selected_indices, config.result_dir)
+        print("Saved per-frame metrics:", metrics_path)
+
+        if "labels" in data and "label_available" in data:
+            evaluate_sequence_labels(
+                config,
+                device,
+                result,
+                data["labels"].astype(np.int16),
+                data["label_available"].astype(bool),
+                selected_indices,
+                config.result_dir,
+            )
+    else:
+        print("No df_t*.nii.gz found in %s; skipping deformation metrics and label re-propagation." % config.result_dir)
+        print("GIF generation can still use warped_t*.nii.gz and warped_labels_sequence.nii.gz.")
 
     if config.save_motion_gif:
         output = config.motion_gif_output
@@ -114,6 +123,13 @@ def main(config):
             slice_index=config.motion_gif_slice,
             duration=config.gif_duration,
             frame_indices=selected_indices,
+            overlay_labels=config.gif_overlay_labels,
+            overlay_alpha=config.gif_overlay_alpha,
+            contour_only=config.gif_label_contours,
+            show_label_masks=config.gif_show_label_masks,
+            smooth_predicted_labels=config.gif_smooth_predicted_labels,
+            predicted_label_smoothing_sigma=config.gif_predicted_label_smoothing_sigma,
+            include_source_frame=config.gif_include_source_frame,
         )
         print("Saved motion GIF:", output)
         print("frames:", num_frames)
@@ -132,5 +148,12 @@ if __name__ == "__main__":
     parser.add_argument("--motion_gif_output", type=str, default=None)
     parser.add_argument("--motion_gif_slice", type=int, default=None)
     parser.add_argument("--gif_duration", type=float, default=0.35)
+    parser.add_argument("--gif_overlay_labels", action="store_true")
+    parser.add_argument("--gif_overlay_alpha", type=float, default=0.45)
+    parser.add_argument("--gif_label_contours", action="store_true")
+    parser.add_argument("--gif_show_label_masks", action="store_true")
+    parser.add_argument("--gif_smooth_predicted_labels", action="store_true")
+    parser.add_argument("--gif_predicted_label_smoothing_sigma", type=float, default=0.8)
+    parser.add_argument("--gif_include_source_frame", action="store_true")
     parser.add_argument("--device", type=str, default="cpu")
     main(parser.parse_args())

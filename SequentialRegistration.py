@@ -448,6 +448,13 @@ def main(config):
                 slice_index=config.gif_slice,
                 duration=config.gif_duration,
                 frame_indices=selected_indices,
+                overlay_labels=config.gif_overlay_labels,
+                overlay_alpha=config.gif_overlay_alpha,
+                contour_only=config.gif_label_contours,
+                show_label_masks=config.gif_show_label_masks,
+                smooth_predicted_labels=config.gif_smooth_predicted_labels,
+                predicted_label_smoothing_sigma=config.gif_predicted_label_smoothing_sigma,
+                include_source_frame=config.gif_include_source_frame,
             )
             print("---GIF Saved: %s---" % gif_path)
         if config.save_motion_gif:
@@ -461,6 +468,13 @@ def main(config):
                 slice_index=config.motion_gif_slice,
                 duration=config.gif_duration,
                 frame_indices=selected_indices,
+                overlay_labels=config.gif_overlay_labels,
+                overlay_alpha=config.gif_overlay_alpha,
+                contour_only=config.gif_label_contours,
+                show_label_masks=config.gif_show_label_masks,
+                smooth_predicted_labels=config.gif_smooth_predicted_labels,
+                predicted_label_smoothing_sigma=config.gif_predicted_label_smoothing_sigma,
+                include_source_frame=config.gif_include_source_frame,
             )
             print("---Motion GIF Saved: %s---" % gif_path)
         if config.panel_dir is not None:
@@ -526,6 +540,13 @@ if __name__ == '__main__':
     parser.add_argument("--gif_dir", type=str, default=None)
     parser.add_argument("--gif_slice", type=int, default=None)
     parser.add_argument("--gif_duration", type=float, default=0.35)
+    parser.add_argument("--gif_overlay_labels", action="store_true")
+    parser.add_argument("--gif_overlay_alpha", type=float, default=0.45)
+    parser.add_argument("--gif_label_contours", action="store_true")
+    parser.add_argument("--gif_show_label_masks", action="store_true")
+    parser.add_argument("--gif_smooth_predicted_labels", action="store_true")
+    parser.add_argument("--gif_predicted_label_smoothing_sigma", type=float, default=0.8)
+    parser.add_argument("--gif_include_source_frame", action="store_true")
     parser.add_argument("--save_motion_gif", action="store_true")
     parser.add_argument("--motion_gif_dir", type=str, default=None)
     parser.add_argument("--motion_gif_slice", type=int, default=None)

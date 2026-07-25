@@ -66,8 +66,51 @@ For an already-finished run, evaluate each saved target frame and create the mot
 python EvaluateSequenceResults.py \
   --sequence_npz "./preprocessed_sequences/patient001_sequence.npz" \
   --result_dir "./result_sequence_mlp_rk/patient001" \
-  --save_motion_gif
+  --save_motion_gif \
+  --gif_overlay_labels \
+  --gif_show_label_masks \
+  --gif_smooth_predicted_labels \
+  --gif_predicted_label_smoothing_sigma 0.8 \
+  --gif_include_source_frame
 ```
+
+Use `--gif_label_contours` to draw only label contours over the images. Use `--gif_show_label_masks` to add a second row with standalone color masks. Use `--gif_smooth_predicted_labels` to smooth only the predicted label visualization and reduce jagged edges. Use `--gif_include_source_frame` to prepend an identity frame where `SOURCE`, `PREDICTED`, and `FIXED` are all the source frame. Default label colors are RV red, myocardium green, and LV blue.
+
+For ED/ES-only bidirectional propagation, run registration from ED to ES and from ES to ED, then fuse propagated labels by averaging one-hot label votes:
+
+```bash
+python BidirectionalEDESRegistration.py \
+  --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
+  --savepath ./result_bidirectional_edes \
+  --patient_ids patient101 \
+  --network mlp \
+  --epoches 500 \
+  --save_motion_gif \
+  --gif_overlay_labels \
+  --gif_label_contours \
+  --gif_show_label_masks \
+  --gif_smooth_predicted_labels \
+  --gif_predicted_label_smoothing_sigma 0.8 \
+  --gif_include_source_frame
+```
+
+This writes direction-specific results under `ED_to_ES/` and `ES_to_ED/`, keeps the original ED/ES labels in the fused sequence, and saves `bidirectional_fused_labels_ED_to_ES.nii.gz` plus a fused-label GIF.
+
+To compare RK4 and Euler on two GPUs at the same time, preprocess the ACDC test set first and then run:
+
+```bash
+python RunACDCSolverBenchmark.py \
+  --sequence_patterns "./preprocessed_acdc_test/*_sequence.npz" \
+  --save_root ./result_acdc_test_solver_benchmark \
+  --rk_device cuda:0 \
+  --euler_device cuda:1 \
+  --network mlp \
+  --mlp_hidden_channels 256 \
+  --steps_per_interval 8 \
+  --epoches 800
+```
+
+This launches RK on GPU 0 and Euler on GPU 1, saves results under `RK/` and `Euler/`, then writes `solver_comparison_summary.csv`. Since ACDC does not provide ground-truth deformation fields, the summary reports deformation quality through image/label alignment and regularity proxies: NCC, MSE, Dice/MCD when labels exist, negative Jacobian ratio, Jacobian volume error, and displacement spatial-gradient energy.
 
 To create a GIF after registration has already finished:
 
