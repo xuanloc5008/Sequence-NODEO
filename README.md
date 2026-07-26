@@ -41,19 +41,23 @@ When ACDC ground-truth masks are available next to the 4D file, preprocessing al
 Sequential registration now keeps the 3D pipeline while supporting:
 
 - adjoint/checkpointed sequential optimization by default; pass `--no_adjoint` to keep the full autograd graph for debugging
-- `--ode_solver Euler` or `--ode_solver RK`
-- `--network conv`, `--network brainnet`, or `--network mlp` for the per-voxel MLP velocity parameterization described in the paper
+- `--ode_solver Euler`, `--ode_solver ERK`/`ESRK`, or `--ode_solver RK4`
+- `--ode_solver RK` is kept for old commands, but now maps to the ESRK-15 solver from the extended-stability Runge-Kutta paper
+- `--network monai_unet`, `--network conv`, `--network brainnet`, or `--network mlp`; `monai_unet` is the default 3D MONAI U-Net velocity field
+- MONAI U-Net capacity can be adjusted with `--monai_channels`, `--monai_strides`, and `--monai_num_res_units`
 - label propagation/evaluation outputs when labels exist in the preprocessed `.npz`: `warped_labels_sequence.nii.gz`, `label_metrics.csv`, and `jacobian_metrics.csv`
 
-Example using RK and the per-voxel MLP:
+Example using ESRK-15 and the per-voxel MLP:
 
 ```bash
 python SequentialRegistration.py \
   --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
-  --savepath ./result_sequence_mlp_rk \
+  --savepath ./result_sequence_mlp_erk \
   --patient_ids patient001 \
-  --network mlp \
-  --ode_solver RK \
+  --network monai_unet \
+  --monai_channels 16 32 64 128 \
+  --monai_strides 2 2 2 \
+  --ode_solver ERK \
   --per_frame_eval \
   --save_motion_gif
 ```
@@ -83,7 +87,7 @@ python BidirectionalEDESRegistration.py \
   --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
   --savepath ./result_bidirectional_edes \
   --patient_ids patient101 \
-  --network mlp \
+  --network monai_unet \
   --epoches 500 \
   --save_motion_gif \
   --gif_overlay_labels \
@@ -96,7 +100,7 @@ python BidirectionalEDESRegistration.py \
 
 This writes direction-specific results under `ED_to_ES/` and `ES_to_ED/`, keeps the original ED/ES labels in the fused sequence, and saves `bidirectional_fused_labels_ED_to_ES.nii.gz` plus a fused-label GIF.
 
-To compare RK4 and Euler on two GPUs at the same time, preprocess the ACDC test set first and then run:
+To compare ESRK-15 and Euler on two GPUs at the same time, preprocess the ACDC test set first and then run:
 
 ```bash
 python RunACDCSolverBenchmark.py \
@@ -104,13 +108,13 @@ python RunACDCSolverBenchmark.py \
   --save_root ./result_acdc_test_solver_benchmark \
   --rk_device cuda:0 \
   --euler_device cuda:1 \
-  --network mlp \
+  --network monai_unet \
   --mlp_hidden_channels 256 \
   --steps_per_interval 8 \
   --epoches 800
 ```
 
-This launches RK on GPU 0 and Euler on GPU 1, saves results under `RK/` and `Euler/`, then writes `solver_comparison_summary.csv`. Since ACDC does not provide ground-truth deformation fields, the summary reports deformation quality through image/label alignment and regularity proxies: NCC, MSE, Dice/MCD when labels exist, negative Jacobian ratio, Jacobian volume error, and displacement spatial-gradient energy.
+This launches ESRK-15 through the backward-compatible `RK` solver name on GPU 0 and Euler on GPU 1, saves results under `RK/` and `Euler/`, then writes `solver_comparison_summary.csv`. Since ACDC does not provide ground-truth deformation fields, the summary reports deformation quality through image/label alignment and regularity proxies: NCC, MSE, Dice/MCD when labels exist, negative Jacobian ratio, Jacobian volume error, and displacement spatial-gradient energy. Use `--ode_solver RK4` when you need the old classical RK4 baseline.
 
 To create a GIF after registration has already finished:
 

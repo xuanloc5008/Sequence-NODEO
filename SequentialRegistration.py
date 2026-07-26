@@ -8,7 +8,7 @@ import torch
 from scipy import ndimage
 
 from Loss import NCC, JacboianDet, jacobian_volume_loss, magnitude_loss, neg_Jdet_loss, smoothloss_loss
-from Network import BrainNet, ConvTimeNet, PerVoxelMLPNet
+from Network import BrainNet, ConvTimeNet, MonaiUNetTimeNet, PerVoxelMLPNet
 from NeuralODE import SequentialNeuralODE
 from Utils import SpatialTransformer, generate_grid3D_tensor, save_nii
 
@@ -45,6 +45,16 @@ def sequence_registration(config, device, sequence):
                               time_channels=config.time_channels,
                               base_channels=config.base_channels,
                               velocity_scale=config.velocity_scale).to(device)
+    elif config.network == "monai_unet":
+        network = MonaiUNetTimeNet(img_sz=im_shape,
+                                   smoothing_kernel=config.smoothing_kernel,
+                                   smoothing_win=config.smoothing_win,
+                                   smoothing_pass=config.smoothing_pass,
+                                   time_channels=config.time_channels,
+                                   channels=config.monai_channels,
+                                   strides=config.monai_strides,
+                                   num_res_units=config.monai_num_res_units,
+                                   velocity_scale=config.velocity_scale).to(device)
     elif config.network == "mlp":
         network = PerVoxelMLPNet(img_sz=im_shape,
                                  smoothing_kernel=config.smoothing_kernel,
@@ -512,8 +522,11 @@ if __name__ == '__main__':
 
     parser.add_argument("--ds", type=int, default=2)
     parser.add_argument("--bs", type=int, default=16)
-    parser.add_argument("--network", type=str, default="conv", choices=["conv", "brainnet", "mlp"])
+    parser.add_argument("--network", type=str, default="monai_unet", choices=["conv", "brainnet", "mlp", "monai_unet"])
     parser.add_argument("--base_channels", type=int, default=16)
+    parser.add_argument("--monai_channels", type=int, nargs="+", default=[16, 32, 64, 128])
+    parser.add_argument("--monai_strides", type=int, nargs="+", default=[2, 2, 2])
+    parser.add_argument("--monai_num_res_units", type=int, default=2)
     parser.add_argument("--mlp_hidden_channels", type=int, default=256)
     parser.add_argument("--mlp_hidden_layers", type=int, default=4)
     parser.add_argument("--mlp_chunk_size", type=int, default=262144)
@@ -524,7 +537,7 @@ if __name__ == '__main__':
     parser.add_argument("--smoothing_pass", type=int, default=1)
 
     parser.add_argument("--steps_per_interval", type=int, default=8)
-    parser.add_argument("--ode_solver", type=str, default="Euler", choices=["Euler", "RK"])
+    parser.add_argument("--ode_solver", type=str, default="Euler", choices=["Euler", "RK", "ERK", "ESRK", "RK4"])
     parser.add_argument("--no_adjoint", action="store_true")
     parser.add_argument("--STEP_SIZE", type=float, default=0.001)
     parser.add_argument("--epoches", type=int, default=500)

@@ -27,6 +27,8 @@ def build_registration_command(config, solver, device, savepath):
         "--network", config.network,
         "--ode_solver", solver,
         "--device", device,
+        "--base_channels", str(config.base_channels),
+        "--monai_num_res_units", str(config.monai_num_res_units),
         "--steps_per_interval", str(config.steps_per_interval),
         "--velocity_scale", str(config.velocity_scale),
         "--mlp_hidden_channels", str(config.mlp_hidden_channels),
@@ -44,6 +46,10 @@ def build_registration_command(config, solver, device, savepath):
         "--source_frame", config.source_frame,
         "--per_frame_eval",
     ])
+    cmd.append("--monai_channels")
+    cmd.extend([str(channel) for channel in config.monai_channels])
+    cmd.append("--monai_strides")
+    cmd.extend([str(stride) for stride in config.monai_strides])
 
     add_if_not_none(cmd, "--patient_ids", config.patient_ids)
     add_if_not_none(cmd, "--max_patients", config.max_patients)
@@ -159,7 +165,11 @@ if __name__ == "__main__":
     parser.add_argument("--info_dir", type=str, default=None)
     parser.add_argument("--max_target_frames", type=int, default=None)
 
-    parser.add_argument("--network", type=str, default="mlp", choices=["conv", "brainnet", "mlp"])
+    parser.add_argument("--network", type=str, default="monai_unet", choices=["conv", "brainnet", "mlp", "monai_unet"])
+    parser.add_argument("--base_channels", type=int, default=16)
+    parser.add_argument("--monai_channels", type=int, nargs="+", default=[16, 32, 64, 128])
+    parser.add_argument("--monai_strides", type=int, nargs="+", default=[2, 2, 2])
+    parser.add_argument("--monai_num_res_units", type=int, default=2)
     parser.add_argument("--mlp_hidden_channels", type=int, default=256)
     parser.add_argument("--mlp_hidden_layers", type=int, default=4)
     parser.add_argument("--mlp_chunk_size", type=int, default=262144)

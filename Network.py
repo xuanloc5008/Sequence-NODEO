@@ -247,6 +247,79 @@ class ConvTimeNet(ODEF):
         return v
 
 
+class MonaiUNetTimeNet(ODEF):
+    def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass,
+                 time_channels=3, channels=(16, 32, 64, 128), strides=(2, 2, 2),
+                 num_res_units=2, velocity_scale=1.0):
+        super(MonaiUNetTimeNet, self).__init__()
+        try:
+            from monai.networks.nets import UNet
+        except ImportError as exc:
+            raise ImportError(
+                "MONAI is required for --network monai_unet. Install it with `pip install monai` "
+                "or add it from requirements.txt."
+            ) from exc
+
+        if len(channels) != len(strides) + 1:
+            raise ValueError("monai_channels must contain exactly len(monai_strides) + 1 values.")
+
+        self.img_sz = img_sz
+        self.time_channels = time_channels
+        self.smoothing_kernel = smoothing_kernel
+        self.smoothing_pass = smoothing_pass
+        self.velocity_scale = velocity_scale
+        self.unet = UNet(
+            spatial_dims=3,
+            in_channels=3 + self.time_channels,
+            out_channels=3,
+            channels=tuple(channels),
+            strides=tuple(strides),
+            num_res_units=num_res_units,
+            act="PRELU",
+            norm="INSTANCE",
+        )
+
+        if self.smoothing_kernel == 'AK':
+            self.sk = AveragingKernel(win=smoothing_win)
+        else:
+            self.sk = GaussianKernel(win=smoothing_win, nsig=0.1)
+
+    def _append_time_channels(self, x, t):
+        if self.time_channels == 0:
+            return x
+        if t is None:
+            t = torch.zeros((), dtype=x.dtype, device=x.device)
+        t = torch.as_tensor(t, dtype=x.dtype, device=x.device).reshape(())
+        channels = []
+        if self.time_channels >= 1:
+            channels.append(torch.ones_like(x[:, :1]) * t)
+        if self.time_channels >= 2:
+            channels.append(torch.ones_like(x[:, :1]) * torch.sin(t))
+        if self.time_channels >= 3:
+            channels.append(torch.ones_like(x[:, :1]) * torch.cos(t))
+        while len(channels) < self.time_channels:
+            channels.append(torch.ones_like(x[:, :1]) * (t ** (len(channels) + 1)))
+        return torch.cat([x] + channels[:self.time_channels], dim=1)
+
+    def _smooth_velocity(self, v):
+        for _ in range(self.smoothing_pass):
+            if self.smoothing_kernel == 'AK':
+                v = self.sk(v)
+            else:
+                v_x = self.sk(v[:, 0, :, :, :].unsqueeze(1))
+                v_y = self.sk(v[:, 1, :, :, :].unsqueeze(1))
+                v_z = self.sk(v[:, 2, :, :, :].unsqueeze(1))
+                v = torch.cat([v_x, v_y, v_z], 1)
+        return v
+
+    def forward(self, x, t=None):
+        imgx, imgy, imgz = self.img_sz
+        x = self._append_time_channels(x, t)
+        v = self.unet(x)
+        v = v[:, :, :imgx, :imgy, :imgz] * self.velocity_scale
+        return self._smooth_velocity(v)
+
+
 class PerVoxelMLPNet(ODEF):
     def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass,
                  time_channels=3, hidden_channels=128, hidden_layers=4,

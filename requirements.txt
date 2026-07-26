@@ -2,5 +2,6 @@ numpy
 scipy
 nibabel
 torch
+monai
 imageio
 matplotlib

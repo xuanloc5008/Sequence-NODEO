@@ -3,6 +3,45 @@ import torch
 from torch import Tensor
 from torch import nn
 
+
+ESRK15_A = (
+    (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    (0.0243586417803786, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0258303808904268, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0667956303329210, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0140960387721938, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0412105997557866, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0149469583607297, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.414086419082813, 0, 0, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.00395908281378477, 0, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.480561088337756, 0, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.00661245794721050, 0.319660987317690, 0, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.00661245794721050, 0.216746869496930, 0.00668808071535874, 0, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.00661245794721050, 0.216746869496930, 0, 0.0374638233561973, 0, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.00661245794721050, 0.216746869496930, 0, 0.422645975498266, 0.439499983548480, 0, 0),
+    (0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.0358989324994081, 0.00661245794721050, 0.216746869496930, 0, 0.422645975498266, 0.0327614907498598, 0.367805790222090, 0),
+)
+ESRK15_B = (
+    0.035898932499408134, 0.035898932499408134, 0.035898932499408134,
+    0.035898932499408134, 0.035898932499408134, 0.035898932499408134,
+    0.035898932499408134, 0.035898932499408134, 0.006612457947210495,
+    0.21674686949693006, 0.0, 0.42264597549826616,
+    0.03276149074985981, 0.0330623263939421, 0.0009799086295048407,
+)
+ESRK15_C = tuple(sum(row) for row in ESRK15_A)
+
+
+def _esrk15_coefficients(device, dtype):
+    a = torch.tensor(ESRK15_A, device=device, dtype=dtype)
+    b = torch.tensor(ESRK15_B, device=device, dtype=dtype)
+    c = torch.tensor(ESRK15_C, device=device, dtype=dtype)
+    return a, b, c
+
+
+def _is_nonzero(value):
+    return abs(float(value)) > 0.0
+
+
 def RK(z0, n_steps, f, h):
     '''
     4th Order Runge Kutta Numerical Solver
@@ -22,6 +61,34 @@ def RK(z0, n_steps, f, h):
         k3 = h * f(z + 0.5 * k2)
         k4 = h * f(z + k3)
         z = z + (1.0 / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+    return z
+
+
+RK4 = RK
+
+
+def ERK(z0, n_steps, f, h):
+    '''
+    15-stage extended-stability explicit Runge-Kutta solver from
+    "Extended-stability Runge-Kutta solvers for Neural ODE".
+    '''
+    z = z0
+    a, b, _ = _esrk15_coefficients(z0.device, z0.dtype)
+    stages = b.numel()
+    for _ in range(int(n_steps)):
+        k = []
+        for i in range(stages):
+            z_stage = z
+            if i > 0:
+                acc = None
+                for j in range(i):
+                    if _is_nonzero(a[i, j]):
+                        term = a[i, j] * k[j]
+                        acc = term if acc is None else acc + term
+                if acc is not None:
+                    z_stage = z + h * acc
+            k.append(f(z_stage))
+        z = z + h * sum(b[i] * k[i] for i in range(stages) if _is_nonzero(b[i]))
     return z
 
 def Euler(z0, n_steps, f, step_size):
@@ -81,6 +148,54 @@ def RK_time(z0, t0, t1, steps, func, step_size, return_velocities=False):
     if return_velocities:
         return z, velocities
     return z
+
+
+RK4_time = RK_time
+
+
+def ERK_time(z0, t0, t1, steps, func, step_size, return_velocities=False):
+    z = z0
+    velocities = []
+    dt = (t1 - t0) / steps
+    h = step_size * dt
+    a, b, c = _esrk15_coefficients(z0.device, z0.dtype)
+    stages = b.numel()
+    for i_step in range(steps):
+        t_cur = t0 + dt * i_step
+        k = []
+        for i in range(stages):
+            z_stage = z
+            if i > 0:
+                acc = None
+                for j in range(i):
+                    if _is_nonzero(a[i, j]):
+                        term = a[i, j] * k[j]
+                        acc = term if acc is None else acc + term
+                if acc is not None:
+                    z_stage = z + h * acc
+            k.append(_call_func(func, z_stage, t_cur + c[i] * dt))
+        v = sum(b[i] * k[i] for i in range(stages) if _is_nonzero(b[i]))
+        z = z + h * v
+        if return_velocities:
+            velocities.append(v)
+    if return_velocities:
+        return z, velocities
+    return z
+
+
+def _select_solver(ode_solve, time_dependent=False):
+    solvers = {
+        'Euler': Euler_time if time_dependent else Euler,
+        'RK': ERK_time if time_dependent else ERK,
+        'ERK': ERK_time if time_dependent else ERK,
+        'ESRK': ERK_time if time_dependent else ERK,
+        'RK4': RK4_time if time_dependent else RK4,
+    }
+    try:
+        return solvers[ode_solve]
+    except KeyError:
+        valid = ', '.join(solvers)
+        raise ValueError(f"Unknown ODE solver {ode_solve!r}. Expected one of: {valid}.")
 
 class ODEF(nn.Module):
     def forward_with_grad(self, z, grad_outputs):
@@ -213,7 +328,7 @@ class NeuralODE(nn.Module):
         super(NeuralODE, self).__init__()
         assert isinstance(func, ODEF)
         self.func = func
-        self.ode_solve = Euler if ode_solve == 'Euler' else RK
+        self.ode_solve = _select_solver(ode_solve)
         self.STEP_SIZE = STEP_SIZE
 
     def forward(self, z0, t=Tensor([0., 1.]), return_whole_sequence=False):
@@ -293,7 +408,7 @@ class SequentialNeuralODE(nn.Module):
         self.steps_per_interval = max(1, int(steps_per_interval))
         self.step_size = step_size
         self.ode_solve_name = ode_solve
-        self.ode_solve = Euler_time if ode_solve == 'Euler' else RK_time
+        self.ode_solve = _select_solver(ode_solve, time_dependent=True)
         self.use_adjoint = use_adjoint
 
     def forward(self, z0, frame_times):

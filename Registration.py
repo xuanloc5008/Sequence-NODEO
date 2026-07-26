@@ -157,7 +157,7 @@ if __name__ == '__main__':
                         help="number of time steps between the two images, >=2.")
     parser.add_argument("--optimizer", type=str,
                         dest="optimizer", default='Euler',
-                        help="Euler or RK.")
+                        help="Euler, RK/ERK/ESRK, or RK4. RK now uses ESRK-15.")
     parser.add_argument("--STEP_SIZE", type=float,
                         dest="STEP_SIZE", default=0.001,
                         help="step size for numerical integration.")
