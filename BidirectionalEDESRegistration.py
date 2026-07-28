@@ -82,7 +82,11 @@ def fuse_two_label_maps(ed_label_map, es_label_map, gt_labels, label_available, 
     return np.stack(fused, axis=0)
 
 
-def save_fused_label_metrics(savepath, fused_labels, gt_labels, label_available, canonical_indices, eval_labels):
+def save_fused_label_metrics(savepath, fused_labels, gt_labels, label_available, canonical_indices, eval_labels,
+                             voxel_spacing=None):
+    if voxel_spacing is None:
+        voxel_spacing = (1.0, 1.0, 1.0)
+    voxel_spacing = tuple(float(v) for v in np.asarray(voxel_spacing).reshape(-1)[:3])
     rows = []
     for local_idx, frame_idx in enumerate(canonical_indices):
         frame_idx = int(frame_idx)
@@ -91,11 +95,14 @@ def save_fused_label_metrics(savepath, fused_labels, gt_labels, label_available,
         pred = fused_labels[local_idx]
         target = gt_labels[frame_idx]
         for label in eval_labels:
+            mcd_vox = mean_contour_distance(pred, target, label)
+            mcd_mm = mean_contour_distance(pred, target, label, spacing=voxel_spacing)
             rows.append([
                 frame_idx,
                 int(label),
                 dice_score(pred, target, label),
-                mean_contour_distance(pred, target, label),
+                mcd_vox,
+                mcd_mm,
             ])
     if len(rows) == 0:
         return None
@@ -104,7 +111,7 @@ def save_fused_label_metrics(savepath, fused_labels, gt_labels, label_available,
         output,
         np.asarray(rows, dtype=np.float64),
         delimiter=",",
-        header="frame_index,label,dice,mcd_vox",
+        header="frame_index,label,dice,mcd_vox,mcd_mm",
         comments="",
     )
     return output
@@ -178,7 +185,15 @@ def process_patient(config, device, patient_path):
     save_nii(fused.astype(np.int16), os.path.join(patient_savepath, "bidirectional_fused_labels_ED_to_ES.nii.gz"))
     np.savetxt(os.path.join(patient_savepath, "bidirectional_interval_indices.txt"), ed_to_es, fmt="%d")
     fused_viz_dir = save_fused_visualization_dir(patient_savepath, ed_result, fused, ed_to_es)
-    metrics_path = save_fused_label_metrics(patient_savepath, fused, labels, label_available, ed_to_es, config.eval_labels)
+    metrics_path = save_fused_label_metrics(
+        patient_savepath,
+        fused,
+        labels,
+        label_available,
+        ed_to_es,
+        config.eval_labels,
+        voxel_spacing=metadata.get("voxel_spacing"),
+    )
     if metrics_path is not None:
         print("---Fused label metrics saved: %s---" % metrics_path)
 
@@ -225,16 +240,21 @@ if __name__ == "__main__":
 
     parser.add_argument("--ds", type=int, default=2)
     parser.add_argument("--bs", type=int, default=16)
-    parser.add_argument("--network", type=str, default="monai_unet", choices=["conv", "brainnet", "mlp", "monai_unet"])
+    parser.add_argument("--network", type=str, default="monai_unet",
+                        choices=["conv", "brainnet", "mlp", "monai_unet", "nestedmorph"])
     parser.add_argument("--base_channels", type=int, default=16)
     parser.add_argument("--monai_channels", type=int, nargs="+", default=[16, 32, 64, 128])
     parser.add_argument("--monai_strides", type=int, nargs="+", default=[2, 2, 2])
     parser.add_argument("--monai_num_res_units", type=int, default=2)
+    parser.add_argument("--nestedmorph_channels", type=int, nargs="+", default=[16, 32, 64])
+    parser.add_argument("--nestedmorph_heads", type=int, default=1)
+    parser.add_argument("--nestedmorph_blocks", type=int, default=1)
     parser.add_argument("--mlp_hidden_channels", type=int, default=256)
     parser.add_argument("--mlp_hidden_layers", type=int, default=4)
     parser.add_argument("--mlp_chunk_size", type=int, default=262144)
     parser.add_argument("--velocity_scale", type=float, default=0.6)
-    parser.add_argument("--time_channels", type=int, default=3)
+    parser.add_argument("--time_channels", type=int, default=1)
+    parser.add_argument("--time_encoding", type=str, default="raw", choices=["raw", "fourier"])
     parser.add_argument("--smoothing_kernel", type=str, default="AK")
     parser.add_argument("--smoothing_win", type=int, default=5)
     parser.add_argument("--smoothing_pass", type=int, default=1)
@@ -247,9 +267,10 @@ if __name__ == "__main__":
     parser.add_argument("--NCC_win", type=int, default=21)
     parser.add_argument("--lr", type=float, default=0.005)
     parser.add_argument("--lambda_J", type=float, default=3.5)
+    parser.add_argument("--lambda_Jvol", type=float, default=0.0)
     parser.add_argument("--lambda_df", type=float, default=0.2)
     parser.add_argument("--lambda_v", type=float, default=0.00005)
-    parser.add_argument("--lambda_mse", type=float, default=0.000005)
+    parser.add_argument("--lambda_mse", type=float, default=0.0)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--print_every", type=int, default=20)
     parser.add_argument("--device", type=str, default="cuda:0")

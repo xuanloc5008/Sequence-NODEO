@@ -7,6 +7,7 @@ import zlib
 
 import nibabel as nib
 import numpy as np
+from scipy import ndimage
 
 
 def normalize_frame(frame):
@@ -48,12 +49,24 @@ def find_acdc_gt_paths(image_path):
     return sorted(glob.glob(os.path.join(patient_dir, "%s_frame*_gt.nii.gz" % patient_id)))
 
 
-def label_mask_from_gt(path, labels, expected_shape, time_axis=-1):
+def resample_spatial(data, zoom_factors, order):
+    if zoom_factors is None:
+        return data
+    if data.ndim == 3:
+        return ndimage.zoom(data, zoom_factors, order=order)
+    if data.ndim == 4:
+        return ndimage.zoom(data, tuple(zoom_factors) + (1.0,), order=order)
+    raise ValueError("Expected 3D or 4D data for spatial resampling, got %s" % (data.shape,))
+
+
+def label_mask_from_gt(path, labels, expected_shape, time_axis=-1, resample_zoom=None):
     data = nib.load(path).get_fdata()
     if data.ndim == 4:
         data = np.moveaxis(data, time_axis, -1)
+        data = resample_spatial(data, resample_zoom, order=0)
         mask = np.any(np.isin(data, labels), axis=3)
     elif data.ndim == 3:
+        data = resample_spatial(data, resample_zoom, order=0)
         mask = np.isin(data, labels)
     else:
         raise ValueError("Expected a 3D or 4D label NIfTI, got shape %s from %s" % (data.shape, path))
@@ -63,8 +76,11 @@ def label_mask_from_gt(path, labels, expected_shape, time_axis=-1):
     return mask
 
 
-def crop_label_roi_4d(volume, label_paths, labels, margin=8, time_axis=-1):
-    masks = [label_mask_from_gt(path, labels, volume.shape, time_axis=time_axis) for path in label_paths]
+def crop_label_roi_4d(volume, label_paths, labels, margin=8, time_axis=-1, resample_zoom=None):
+    masks = [
+        label_mask_from_gt(path, labels, volume.shape, time_axis=time_axis, resample_zoom=resample_zoom)
+        for path in label_paths
+    ]
     if len(masks) == 0:
         return None, None, None
     mask = np.any(np.stack(masks, axis=0), axis=0)
@@ -164,13 +180,29 @@ def save_roi_preview(volume, cropped, roi_start, roi_stop, output_path, preview_
 
 def preprocess_acdc_4d(path, time_axis=-1, roi_margin=8, foreground_threshold=0.0,
                        max_frames=None, preview_path=None, preview_frames=4,
-                       roi_source="labels", roi_labels=None, label_paths=None):
+                       roi_source="labels", roi_labels=None, label_paths=None,
+                       target_xy_spacing=None):
     img = nib.load(path)
     volume = img.get_fdata().astype(np.float32)
     if volume.ndim != 4:
         raise ValueError("Expected a 4D NIfTI volume, got shape %s from %s" % (volume.shape, path))
 
+    original_spacing = np.asarray(img.header.get_zooms()[:3], dtype=np.float32)
+    voxel_spacing = original_spacing.copy()
+    resample_zoom = None
     volume = np.moveaxis(volume, time_axis, -1)
+    if target_xy_spacing is not None:
+        target_xy_spacing = np.asarray(target_xy_spacing, dtype=np.float32)
+        if target_xy_spacing.size != 2 or np.any(target_xy_spacing <= 0):
+            raise ValueError("target_xy_spacing must contain two positive values")
+        resample_zoom = (
+            float(original_spacing[0] / target_xy_spacing[0]),
+            float(original_spacing[1] / target_xy_spacing[1]),
+            1.0,
+        )
+        volume = resample_spatial(volume, resample_zoom, order=1).astype(np.float32)
+        voxel_spacing[:2] = target_xy_spacing
+
     if max_frames is not None:
         volume = volume[..., :max_frames]
 
@@ -185,6 +217,7 @@ def preprocess_acdc_4d(path, time_axis=-1, roi_margin=8, foreground_threshold=0.
             labels=roi_labels,
             margin=roi_margin,
             time_axis=time_axis,
+            resample_zoom=resample_zoom,
         )
         if cropped is None:
             used_roi_source = "foreground"
@@ -207,7 +240,17 @@ def preprocess_acdc_4d(path, time_axis=-1, roi_margin=8, foreground_threshold=0.
         save_roi_preview(volume, cropped, roi_start, roi_stop, preview_path, preview_frames=preview_frames)
     frames = [normalize_frame(cropped[..., i]) for i in range(cropped.shape[3])]
     sequence = np.stack(frames, axis=0).astype(np.float32)
-    return sequence, roi_start, roi_stop, np.asarray(volume.shape[:3], dtype=np.int32), used_roi_source, label_paths
+    return (
+        sequence,
+        roi_start,
+        roi_stop,
+        np.asarray(volume.shape[:3], dtype=np.int32),
+        used_roi_source,
+        label_paths,
+        original_spacing,
+        voxel_spacing,
+        resample_zoom,
+    )
 
 
 def iter_patient_paths(patterns):
@@ -253,7 +296,8 @@ def frame_index0_from_label_path(path):
     return int(match.group(1)) - 1
 
 
-def build_cropped_label_sequence(label_paths, labels_shape, roi_start, roi_stop, max_frames=None):
+def build_cropped_label_sequence(label_paths, labels_shape, roi_start, roi_stop, max_frames=None,
+                                 resample_zoom=None):
     num_frames = labels_shape[-1]
     if max_frames is not None:
         num_frames = min(num_frames, max_frames)
@@ -269,6 +313,7 @@ def build_cropped_label_sequence(label_paths, labels_shape, roi_start, roi_stop,
         label_data = nib.load(label_path).get_fdata().astype(np.int16)
         if label_data.ndim == 4:
             label_data = np.squeeze(label_data)
+        label_data = resample_spatial(label_data, resample_zoom, order=0).astype(np.int16)
         if label_data.ndim != 3:
             continue
         label_sequence[frame_idx] = label_data[slices]
@@ -291,7 +336,17 @@ def main(config):
     for patient_path in patient_paths:
         patient_id = patient_id_from_path(patient_path)
         acdc_info = read_acdc_info(patient_path)
-        sequence, roi_start, roi_stop, original_shape, used_roi_source, label_paths = preprocess_acdc_4d(
+        (
+            sequence,
+            roi_start,
+            roi_stop,
+            original_shape,
+            used_roi_source,
+            label_paths,
+            original_spacing,
+            voxel_spacing,
+            resample_zoom,
+        ) = preprocess_acdc_4d(
             patient_path,
             time_axis=config.time_axis,
             roi_margin=config.roi_margin,
@@ -302,6 +357,7 @@ def main(config):
             roi_source=config.roi_source,
             roi_labels=config.roi_labels,
             label_paths=config.label_paths,
+            target_xy_spacing=config.target_xy_spacing,
         )
         label_sequence, label_available = build_cropped_label_sequence(
             label_paths=label_paths,
@@ -309,6 +365,7 @@ def main(config):
             roi_start=roi_start,
             roi_stop=roi_stop,
             max_frames=config.max_frames,
+            resample_zoom=resample_zoom,
         )
         output_path = os.path.join(config.output_dir, "%s_sequence.npz" % patient_id)
         np.savez_compressed(
@@ -319,6 +376,8 @@ def main(config):
             roi_start=roi_start,
             roi_stop=roi_stop,
             original_shape=original_shape,
+            original_voxel_spacing=original_spacing,
+            voxel_spacing=voxel_spacing,
             roi_source=used_roi_source,
             roi_labels=np.asarray(config.roi_labels, dtype=np.int32),
             label_paths=np.asarray(label_paths),
@@ -350,6 +409,8 @@ if __name__ == "__main__":
     parser.add_argument("--time_axis", type=int, default=-1)
     parser.add_argument("--roi_margin", type=int, default=8)
     parser.add_argument("--foreground_threshold", type=float, default=0.0)
+    parser.add_argument("--target_xy_spacing", type=float, nargs=2, default=None,
+                        help="Optional in-plane resampling before ROI crop, e.g. --target_xy_spacing 1.8 1.8 for the ACDC paper protocol.")
     parser.add_argument("--max_frames", type=int, default=None)
     parser.add_argument("--max_patients", type=int, default=None)
     main(parser.parse_args())

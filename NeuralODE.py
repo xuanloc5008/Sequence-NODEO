@@ -427,7 +427,8 @@ class SequentialNeuralODE(nn.Module):
                 self.steps_per_interval,
                 self.step_size,
             )
-            velocities = (states[1:] - states[:-1]) / (frame_times[1:] - frame_times[:-1]).view(-1, 1, 1, 1, 1, 1)
+            dt_shape = (-1,) + (1,) * (states.dim() - 1)
+            velocities = (states[1:] - states[:-1]) / (frame_times[1:] - frame_times[:-1]).view(dt_shape)
             return states, velocities
 
         z = z0

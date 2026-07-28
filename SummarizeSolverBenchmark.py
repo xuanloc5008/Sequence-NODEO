@@ -60,6 +60,7 @@ def summarize_labels(patient_dir):
     return {
         "dice_mean": nanmean([safe_float(row.get("dice")) for row in rows]),
         "mcd_vox_mean": nanmean([safe_float(row.get("mcd_vox")) for row in rows]),
+        "mcd_mm_mean": nanmean([safe_float(row.get("mcd_mm")) for row in rows]),
     }
 
 
@@ -169,7 +170,7 @@ def main(config):
 
     output_columns = sorted({key for row in all_rows + aggregate_rows for key in row.keys()})
     preferred = [
-        "solver", "patient_id", "n_frames", "ncc_loss_mean", "mse_mean", "dice_mean", "mcd_vox_mean",
+        "solver", "patient_id", "n_frames", "ncc_loss_mean", "mse_mean", "dice_mean", "mcd_mm_mean", "mcd_vox_mean",
         "negative_jacobian_ratio_mean", "jacobian_volume_error_mean",
         "df_spatial_grad_l2_mean", "df_mean", "df_max_mean", "df_file_count",
     ]
@@ -187,7 +188,7 @@ def main(config):
     print("Saved solver comparison CSV:", config.output_csv)
     table_columns = [
         col for col in [
-            "solver", "patient_id", "n_frames", "ncc_loss_mean", "mse_mean", "dice_mean", "mcd_vox_mean",
+            "solver", "patient_id", "n_frames", "ncc_loss_mean", "mse_mean", "dice_mean", "mcd_mm_mean", "mcd_vox_mean",
             "negative_jacobian_ratio_mean", "jacobian_volume_error_mean", "df_spatial_grad_l2_mean",
         ] if col in output_columns
     ]

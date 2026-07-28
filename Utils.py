@@ -73,6 +73,16 @@ def generate_grid3D_tensor(shape):
     grid = torch.stack([z_grid, y_grid, x_grid], dim=0)
     return grid
 
+def generate_grid_tensor(shape):
+    if len(shape) == 3:
+        return generate_grid3D_tensor(shape)
+    if len(shape) != 2:
+        raise ValueError("Expected 2D or 3D shape, got %s" % (shape,))
+    x_grid = torch.linspace(-1., 1., shape[0])
+    y_grid = torch.linspace(-1., 1., shape[1])
+    x_grid, y_grid = torch.meshgrid(x_grid, y_grid, indexing='ij')
+    return torch.stack([y_grid, x_grid], dim=0)
+
 def dice(array1, array2, labels):
     """
     Computes the dice overlap between two arrays for a given set of integer labels.
@@ -84,4 +94,3 @@ def dice(array1, array2, labels):
         bottom = np.maximum(bottom, np.finfo(float).eps)  # add epsilon
         dicem[idx] = top / bottom
     return dicem
-

@@ -37,6 +37,15 @@ class NCC(torch.nn.Module):
 
         return I_win
 
+    def window_sum_conv(self, I, win_size):
+        spatial_dims = I.dim() - 2
+        if spatial_dims == 2:
+            weight = torch.ones((1, 1, win_size, win_size), dtype=I.dtype, device=I.device)
+            return F.conv2d(I, weight, padding=win_size // 2)
+        if spatial_dims == 3:
+            return self.window_sum_cs3D(I, win_size)
+        raise ValueError("NCC expects 2D or 3D tensors, got %d spatial dimensions" % spatial_dims)
+
     def forward(self, I, J):
         # compute CC squares
         I = I.double()
@@ -47,13 +56,13 @@ class NCC(torch.nn.Module):
         IJ = I * J
 
         # compute local sums via cumsum trick
-        I_sum_cs = self.window_sum_cs3D(I, self.win)
-        J_sum_cs = self.window_sum_cs3D(J, self.win)
-        I2_sum_cs = self.window_sum_cs3D(I2, self.win)
-        J2_sum_cs = self.window_sum_cs3D(J2, self.win)
-        IJ_sum_cs = self.window_sum_cs3D(IJ, self.win)
+        I_sum_cs = self.window_sum_conv(I, self.win)
+        J_sum_cs = self.window_sum_conv(J, self.win)
+        I2_sum_cs = self.window_sum_conv(I2, self.win)
+        J2_sum_cs = self.window_sum_conv(J2, self.win)
+        IJ_sum_cs = self.window_sum_conv(IJ, self.win)
 
-        win_size_cs = (self.win * 1.) ** 3
+        win_size_cs = (self.win * 1.) ** (I.dim() - 2)
 
         u_I_cs = I_sum_cs / win_size_cs
         u_J_cs = J_sum_cs / win_size_cs
@@ -69,10 +78,21 @@ class NCC(torch.nn.Module):
         return 1. - torch.mean(cc2).float()
 
 def JacboianDet(J):
-    if J.size(-1) != 3:
-        J = J.permute(0, 2, 3, 4, 1)
+    if J.size(-1) not in (2, 3):
+        if J.dim() == 4:
+            J = J.permute(0, 2, 3, 1)
+        else:
+            J = J.permute(0, 2, 3, 4, 1)
     J = J + 1
     J = J / 2.
+    spatial_dims = J.size(-1)
+    if spatial_dims == 2:
+        scale_factor = torch.tensor([J.size(1), J.size(2)]).to(J).view(1, 1, 1, 2) * 1.
+        J = J * scale_factor
+        dy = J[:, 1:, :-1, :] - J[:, :-1, :-1, :]
+        dx = J[:, :-1, 1:, :] - J[:, :-1, :-1, :]
+        return dx[:, :, :, 0] * dy[:, :, :, 1] - dx[:, :, :, 1] * dy[:, :, :, 0]
+
     scale_factor = torch.tensor([J.size(1), J.size(2), J.size(3)]).to(J).view(1, 1, 1, 1, 3) * 1.
     J = J * scale_factor
 
@@ -97,13 +117,18 @@ def jacobian_volume_loss(J):
     return torch.mean(torch.abs(torch.abs(Jdet) - 1.0))
 
 def smoothloss_loss(df):
-    return (((df[:, :, 1:, :, :] - df[:, :, :-1, :, :]) ** 2).mean() + \
-     ((df[:, :, :, 1:, :] - df[:, :, :, :-1, :]) ** 2).mean() + \
-     ((df[:, :, :, :, 1:] - df[:, :, :, :, :-1]) ** 2).mean())
+    terms = []
+    for dim in range(2, df.dim()):
+        if df.size(dim) <= 1:
+            continue
+        forward = [slice(None)] * df.dim()
+        backward = [slice(None)] * df.dim()
+        forward[dim] = slice(1, None)
+        backward[dim] = slice(None, -1)
+        terms.append(((df[tuple(forward)] - df[tuple(backward)]) ** 2).mean())
+    if len(terms) == 0:
+        return torch.zeros((), dtype=df.dtype, device=df.device)
+    return sum(terms)
 
 def magnitude_loss(all_v):
-    all_v_x_2 = all_v[:, :, 0, :, :, :] * all_v[:, :, 0, :, :, :]
-    all_v_y_2 = all_v[:, :, 1, :, :, :] * all_v[:, :, 1, :, :, :]
-    all_v_z_2 = all_v[:, :, 2, :, :, :] * all_v[:, :, 2, :, :, :]
-    all_v_magnitude = torch.mean(all_v_x_2 + all_v_y_2 + all_v_z_2)
-    return all_v_magnitude
+    return torch.mean(torch.sum(all_v * all_v, dim=2))

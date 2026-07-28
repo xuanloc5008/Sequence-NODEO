@@ -43,8 +43,9 @@ Sequential registration now keeps the 3D pipeline while supporting:
 - adjoint/checkpointed sequential optimization by default; pass `--no_adjoint` to keep the full autograd graph for debugging
 - `--ode_solver Euler`, `--ode_solver ERK`/`ESRK`, or `--ode_solver RK4`
 - `--ode_solver RK` is kept for old commands, but now maps to the ESRK-15 solver from the extended-stability Runge-Kutta paper
-- `--network monai_unet`, `--network conv`, `--network brainnet`, or `--network mlp`; `monai_unet` is the default 3D MONAI U-Net velocity field
+- `--network monai_unet`, `--network nestedmorph`, `--network conv`, `--network brainnet`, or `--network mlp`; `monai_unet` is the default 3D MONAI U-Net velocity field
 - MONAI U-Net capacity can be adjusted with `--monai_channels`, `--monai_strides`, and `--monai_num_res_units`
+- NestedMorph-style 3D attention velocity fields can be enabled with `--network nestedmorph`; this keeps NODEO's Neural ODE integration and uses a NestedMorph attention backbone only to predict `v_theta(phi,t)`
 - label propagation/evaluation outputs when labels exist in the preprocessed `.npz`: `warped_labels_sequence.nii.gz`, `label_metrics.csv`, and `jacobian_metrics.csv`
 
 Example using ESRK-15 and the per-voxel MLP:
@@ -63,6 +64,21 @@ python SequentialRegistration.py \
 ```
 
 The sequential defaults are tuned for larger cardiac motion: `--steps_per_interval 6`, `--velocity_scale 0.5`, `--mlp_hidden_channels 192`, and `--lambda_df 0.1`. For a heavier run, override with `--steps_per_interval 8 --mlp_hidden_channels 256`.
+
+To compare the default MONAI U-Net velocity network with a NestedMorph-style attention velocity network while keeping the same NODEO ODE solver:
+
+```bash
+python SequentialRegistration.py \
+  --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
+  --savepath ./result_sequence_nestedmorph \
+  --patient_ids patient001 \
+  --network nestedmorph \
+  --nestedmorph_channels 16 32 64 \
+  --nestedmorph_heads 1 \
+  --nestedmorph_blocks 1 \
+  --ode_solver ERK \
+  --per_frame_eval
+```
 
 For an already-finished run, evaluate each saved target frame and create the motion GIF without retraining:
 
@@ -162,6 +178,76 @@ python VisualizeRegistrationPanel.py \
   --output_dir "./registration_panels_ed/patient001" \
   --slice_index 5
 ```
+
+## ACDC paper-protocol evaluation
+
+The ACDC experiment in the NODEO dynamic-characterization paper evaluates ES-to-ED cardiac motion tracking on three representative LV slices, reports Dice, MCD in millimeters, and the Jacobian volume-preservation error `|| |J| - 1 ||`.
+
+Preprocess ACDC with the in-plane 1.8 mm spacing used by the paper:
+
+```bash
+python PreprocessACDCSequence.py \
+  --acdc_patterns "/path/to/ACDC/database/training/patient*/patient*_4d.nii.gz" \
+                  "/path/to/ACDC/database/testing/patient*/patient*_4d.nii.gz" \
+  --output_dir ./preprocessed_acdc_paper \
+  --target_xy_spacing 1.8 1.8
+```
+
+Run a standalone NODEO pairwise baseline ES-to-ED:
+
+```bash
+python PairwiseRegistration.py \
+  --sequence_patterns "./preprocessed_acdc_paper/*_sequence.npz" \
+  --savepath ./result_acdc_pair_es_to_ed \
+  --source_frame es \
+  --target_frame ed \
+  --network monai_unet \
+  --ode_solver RK \
+  --per_frame_eval
+```
+
+Run NODEO sequence-aware ES-to-ED. `--sequence_to_target --wrap_to_target` rotates the cardiac cycle from ES forward to ED when ED has a lower raw frame index. By default, the similarity term is paper-style `1 - NCC`; `--lambda_mse` defaults to `0`. Add `--lambda_Jvol 0.1` or another tuned value when you want myocardium volume preservation to be optimized during training rather than only reported during evaluation.
+
+```bash
+python SequentialRegistration.py \
+  --sequence_patterns "./preprocessed_acdc_paper/*_sequence.npz" \
+  --savepath ./result_acdc_sequence_es_to_ed \
+  --source_frame es \
+  --target_frame ed \
+  --sequence_to_target \
+  --wrap_to_target \
+  --network monai_unet \
+  --ode_solver RK \
+  --per_frame_eval \
+  --save_motion_gif \
+  --gif_overlay_labels \
+  --gif_label_contours
+```
+
+To run the same optimizer on one 2D slice while keeping the 3D path available, add:
+
+```bash
+--registration_dim 2 --slice_index 5
+```
+
+If `--slice_index` is omitted, the code uses the middle LV-labelled slice when labels are available. The default remains `--registration_dim 3` with the 3D MONAI U-Net.
+
+Evaluate both runs with the paper protocol:
+
+```bash
+python EvaluateACDCPaperProtocol.py \
+  --sequence_patterns "./preprocessed_acdc_paper/*_sequence.npz" \
+  --method_root Ours-Pair=./result_acdc_pair_es_to_ed \
+                Ours-Sequence=./result_acdc_sequence_es_to_ed \
+  --output_dir ./result_acdc_paper_eval
+```
+
+This writes:
+
+- `acdc_paper_metrics.csv`: per-patient, per-slice, per-label Dice, MCD-mm, and Jacobian volume error.
+- `acdc_paper_summary_by_label.csv`: mean/std grouped by method, slice, and label.
+- `acdc_paper_summary.csv`: mean/std grouped by method and slice.
+- `paper_table3_sota_reference.csv`: the SOTA reference values from Table 3 for convenient side-by-side comparison.
 
 ## Label Index 
 OASIS: [2, 3, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 24, 28, 41, 42, 43, 46, 47, 49, 50, 51, 52, 53, 54, 60]

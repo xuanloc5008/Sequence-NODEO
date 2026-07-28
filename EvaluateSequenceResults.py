@@ -33,9 +33,14 @@ def load_displacement_fields(result_dir):
         data = nib.load(path).get_fdata().astype(np.float32)
         if data.ndim == 5 and data.shape[-2] == 1 and data.shape[-1] == 3:
             data = data[:, :, :, 0, :]
-        if data.ndim != 4 or data.shape[-1] != 3:
-            raise ValueError("Expected displacement field shape [X, Y, Z, 3], got %s from %s" % (data.shape, path))
-        fields.append(torch.from_numpy(data).permute(3, 0, 1, 2))
+        if data.ndim == 4 and data.shape[-2] == 1 and data.shape[-1] == 2:
+            data = data[:, :, 0, :]
+        if data.ndim == 4 and data.shape[-1] == 3:
+            fields.append(torch.from_numpy(data).permute(3, 0, 1, 2))
+        elif data.ndim == 3 and data.shape[-1] == 2:
+            fields.append(torch.from_numpy(data).permute(2, 0, 1))
+        else:
+            raise ValueError("Expected displacement field shape [X, Y, Z, 3] or [X, Y, 2], got %s from %s" % (data.shape, path))
     return torch.stack(fields, dim=0)
 
 
@@ -106,6 +111,7 @@ def main(config):
                 data["label_available"].astype(bool),
                 selected_indices,
                 config.result_dir,
+                voxel_spacing=data["voxel_spacing"].astype(np.float32) if "voxel_spacing" in data else None,
             )
     else:
         print("No df_t*.nii.gz found in %s; skipping deformation metrics and label re-propagation." % config.result_dir)

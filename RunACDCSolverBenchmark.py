@@ -29,12 +29,19 @@ def build_registration_command(config, solver, device, savepath):
         "--device", device,
         "--base_channels", str(config.base_channels),
         "--monai_num_res_units", str(config.monai_num_res_units),
+        "--nestedmorph_heads", str(config.nestedmorph_heads),
+        "--nestedmorph_blocks", str(config.nestedmorph_blocks),
         "--steps_per_interval", str(config.steps_per_interval),
         "--velocity_scale", str(config.velocity_scale),
         "--mlp_hidden_channels", str(config.mlp_hidden_channels),
         "--mlp_hidden_layers", str(config.mlp_hidden_layers),
         "--mlp_chunk_size", str(config.mlp_chunk_size),
+        "--registration_dim", str(config.registration_dim),
+        "--slice_label", str(config.slice_label),
+        "--time_channels", str(config.time_channels),
+        "--time_encoding", config.time_encoding,
         "--lambda_J", str(config.lambda_J),
+        "--lambda_Jvol", str(config.lambda_Jvol),
         "--lambda_df", str(config.lambda_df),
         "--lambda_v", str(config.lambda_v),
         "--lambda_mse", str(config.lambda_mse),
@@ -50,10 +57,13 @@ def build_registration_command(config, solver, device, savepath):
     cmd.extend([str(channel) for channel in config.monai_channels])
     cmd.append("--monai_strides")
     cmd.extend([str(stride) for stride in config.monai_strides])
+    cmd.append("--nestedmorph_channels")
+    cmd.extend([str(channel) for channel in config.nestedmorph_channels])
 
     add_if_not_none(cmd, "--patient_ids", config.patient_ids)
     add_if_not_none(cmd, "--max_patients", config.max_patients)
     add_if_not_none(cmd, "--source_frame_index", config.source_frame_index)
+    add_if_not_none(cmd, "--slice_index", config.slice_index)
     add_if_not_none(cmd, "--info_path", config.info_path)
     add_if_not_none(cmd, "--info_dir", config.info_dir)
     add_if_not_none(cmd, "--max_target_frames", config.max_target_frames)
@@ -165,24 +175,34 @@ if __name__ == "__main__":
     parser.add_argument("--info_dir", type=str, default=None)
     parser.add_argument("--max_target_frames", type=int, default=None)
 
-    parser.add_argument("--network", type=str, default="monai_unet", choices=["conv", "brainnet", "mlp", "monai_unet"])
+    parser.add_argument("--network", type=str, default="monai_unet",
+                        choices=["conv", "brainnet", "mlp", "monai_unet", "nestedmorph"])
+    parser.add_argument("--registration_dim", type=int, default=3, choices=[2, 3])
+    parser.add_argument("--slice_index", type=int, default=None)
+    parser.add_argument("--slice_label", type=int, default=3)
     parser.add_argument("--base_channels", type=int, default=16)
     parser.add_argument("--monai_channels", type=int, nargs="+", default=[16, 32, 64, 128])
     parser.add_argument("--monai_strides", type=int, nargs="+", default=[2, 2, 2])
     parser.add_argument("--monai_num_res_units", type=int, default=2)
+    parser.add_argument("--nestedmorph_channels", type=int, nargs="+", default=[16, 32, 64])
+    parser.add_argument("--nestedmorph_heads", type=int, default=1)
+    parser.add_argument("--nestedmorph_blocks", type=int, default=1)
     parser.add_argument("--mlp_hidden_channels", type=int, default=256)
     parser.add_argument("--mlp_hidden_layers", type=int, default=4)
     parser.add_argument("--mlp_chunk_size", type=int, default=262144)
     parser.add_argument("--velocity_scale", type=float, default=0.7)
+    parser.add_argument("--time_channels", type=int, default=1)
+    parser.add_argument("--time_encoding", type=str, default="raw", choices=["raw", "fourier"])
     parser.add_argument("--steps_per_interval", type=int, default=8)
     parser.add_argument("--no_adjoint", action="store_true")
     parser.add_argument("--epoches", type=int, default=800)
     parser.add_argument("--lr", type=float, default=0.005)
     parser.add_argument("--NCC_win", type=int, default=21)
     parser.add_argument("--lambda_J", type=float, default=3.5)
+    parser.add_argument("--lambda_Jvol", type=float, default=0.0)
     parser.add_argument("--lambda_df", type=float, default=0.1)
     parser.add_argument("--lambda_v", type=float, default=0.00005)
-    parser.add_argument("--lambda_mse", type=float, default=0.000005)
+    parser.add_argument("--lambda_mse", type=float, default=0.0)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--print_every", type=int, default=20)
     parser.add_argument("--eval_labels", type=int, nargs="+", default=[1, 2, 3])
