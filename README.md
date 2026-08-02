@@ -26,6 +26,43 @@ python PreprocessACDCSequence.py \
 
 This writes `*_sequence.npz` and `*_roi_preview.png`. In each preview panel, the left image is the original center ROI slice with a red crop box, and the right image is the cropped ROI. For ACDC, `--roi_labels 1 2 3` corresponds to RV, myocardium, and LV. If no `patient*_frame*_gt.nii.gz` mask is found next to the 4D file, preprocessing falls back to foreground cropping.
 
+To inspect the complete cropped 3D+t sequence before running registration:
+
+```bash
+python VisualizePreprocessedSequence4D.py \
+  --sequence_npz ./preprocessed_sequences_debug/patient003_sequence.npz \
+  --output ./preprocessed_sequences_debug/patient003_preprocessed_4d.gif \
+  --duration 0.25
+```
+
+The animation shows synchronized axial, coronal, and sagittal planes, plus the
+ROI mean-intensity timeline. Slice positions are selected from the largest
+labelled cross-sections when labels exist, otherwise the volume center is used.
+ACDC ground truth is overlaid only on frames where it is available. Specify
+`--x_slice`, `--y_slice`, or `--z_slice` to override the automatic positions,
+or use an `.mp4` output path with `--fps`.
+
+To visualize the same preprocessed sequence after converting every observed
+frame to a point cloud, without registration:
+
+```bash
+python VisualizePointCloudSequence4D.py \
+  --sequence_npz ./preprocessed_sequences_debug/patient003_sequence.npz \
+  --output ./preprocessed_sequences_debug/patient003_observed_pointcloud_4d.gif \
+  --registration_dim 3 \
+  --num_points 1024 \
+  --point_sampling gradient
+```
+
+The animation uses the same `frame_to_point_cloud` conversion as PointODE and a
+fixed physical coordinate system/camera over time. It shows intensity-colored
+and gradient-colored clouds beside the cropped image reference. Points are
+colored by ground-truth anatomy only on labelled ED/ES frames. This is the
+motion of independently sampled observed clouds; particle-correspondence
+trajectories become available only after PointODE registration.
+For a visualization containing every voxel, use
+`--point_sampling dense --num_points 0 --point_size 0.15 --point_alpha 0.16`.
+
 Then optimize one NODEO parameter set per patient sequence:
 
 ```bash
@@ -37,6 +74,167 @@ python SequentialRegistration.py \
 
 `PreprocessACDCSequence.py` crops an LV/RV/myocardium ROI from ACDC label masks when available, falls back to foreground ROI otherwise, and normalizes each frame. `SequentialRegistration.py` then integrates a time-conditioned velocity field with Euler steps and accumulates the image similarity loss over all follow-up frames.
 When ACDC ground-truth masks are available next to the 4D file, preprocessing also stores cropped labels and label availability in the `.npz` file.
+
+### Sequential PointODE registration on cropped frames
+
+To inspect only the cropped-frame to point-cloud conversion, without running
+registration or optimization:
+
+```bash
+python PreviewPointCloudConversion.py \
+  --sequence_npz ./preprocessed_sequences_debug/patient003_sequence.npz \
+  --frame_index 0 \
+  --registration_dim 2 \
+  --num_points 1024 \
+  --point_sampling gradient \
+  --output_dir ./pointcloud_previews/patient003
+```
+
+When `--slice_index` is omitted, the preview selects the slice with the largest
+available labelled area, or the middle slice when that frame has no label. It
+writes the exact point/features consumed by PointODE as `.npz`, an ASCII `.ply`
+for external viewers, a PNG comparing the crop with sampled intensity/gradient/
+labels, and a JSON metadata summary. Use `--registration_dim 3` to convert the
+complete cropped volume, or `--point_sampling dense --num_points 0` to inspect
+every voxel on a small crop.
+
+The same cropped `*_sequence.npz` files can be converted to point clouds and
+optimized independently per patient sequence. `PointCloudSequentialRegistration.py`
+uses a PointODE-style hierarchical KNN encoder, point-wise normalization,
+parameter-shared ODE feature blocks, a full-resolution velocity decoder, and the
+existing sequential Neural ODE solvers:
+
+```bash
+python PointCloudSequentialRegistration.py \
+  --sequence_patterns "./preprocessed_sequences/*_sequence.npz" \
+  --patient_ids patient001 \
+  --registration_dim 2 \
+  --num_points 1024 \
+  --point_sampling gradient \
+  --savepath ./result_pointcloud_sequence \
+  --device cuda:0
+```
+
+Every cropped frame is represented by normalized grid coordinates plus
+intensity and gradient-magnitude features. The source particles are integrated
+through all observation times, while feature-aware Chamfer matching at every
+frame constrains one shared trajectory. This remains test-time, sequence-specific
+optimization; it does not train a registration model across patients.
+
+At the end of each patient run, the command now automatically writes
+`final_label_propagation.gif` inside that patient's result directory. The GIF
+compares target, final prediction, absolute error, available ground truth, and
+the propagated label. It prefers Gaussian-corrected images/labels and falls
+back to the PointODE warp. Use `--no_final_gif` to disable it, or configure it
+with `--final_gif_slice_axis`, `--final_gif_slice_index`,
+`--final_gif_duration`, and `--final_gif_label_contours`.
+
+It also writes `final_pointcloud_label_propagation.gif` with the same fixed-camera
+point-cloud layout as the preprocessing preview. By default every voxel of each
+final predicted frame becomes a point, and RV/MYO/LV propagated labels are
+colored at every time point. Use `--no_final_pointcloud_gif` to keep only the
+comparison GIF, or reduce its density with `--final_pointcloud_gif_sampling gradient`
+and `--final_pointcloud_gif_num_points 4096`.
+
+When the selected source frame has an ACDC label, the label is propagated through
+the point trajectory. Forward particles are interpolated into a dense backward
+field so the command writes outputs compatible with the image pipeline:
+
+- `df_t*.nii.gz`, `warped_t*.nii.gz`, and `fixed_t*.nii.gz`
+- `warped_labels_sequence.nii.gz` and `label_metrics.csv` when labels exist
+- `pointcloud_trajectory.npz` containing the sampled clouds and continuous states
+
+Use `--point_sampling dense --num_points 0` only for small crops. KNN construction
+and Chamfer matching scale poorly with very large dense 3D clouds; the default
+gradient-weighted sampling reconstructs a dense field with KNN interpolation.
+Labels do not affect point sampling by default, so registration remains
+unsupervised. `--retain_source_label_points` is available for experiments where
+coverage of a small labelled anatomy is more important than that constraint.
+
+After initial label propagation, Gaussian correction is enabled by default:
+
+```text
+PointODE propagated label
+  -> per-slice Betti/topology checks
+  -> local topology-uncertainty mask
+  -> Gaussian image renderer
+  -> uncertainty/confidence fusion
+  -> Gaussian label-probability splatting
+  -> final topology guard
+```
+
+This is image/voxel-domain Gaussian splatting rather than a multi-view camera
+renderer. Each sampled source point carries intensity and label probabilities;
+its center follows the PointODE trajectory, while its Gaussian scale is estimated
+from canonical KNN spacing. Reliable regions retain the dense NODEO warp, and
+only topology-uncertain regions are fused with the Gaussian rendering. The final
+guard rejects any slice whose combined RV/MYO/LV topology error score becomes
+worse than the initially propagated label.
+
+Additional outputs are:
+
+- `gaussian_rendered_t*.nii.gz` and uncertainty-fused `corrected_t*.nii.gz`
+- `topology_uncertainty_sequence.nii.gz`
+- `gaussian_label_probabilities.npz` and `gaussian_labels_sequence.nii.gz`
+- `gaussian_topology_metrics.csv` with before/after Betti diagnostics
+- `gaussian_label_metrics.csv` when a target ground-truth label is available
+
+Tune support using `--gaussian_sigma_scale`, `--gaussian_neighbors`,
+`--topology_uncertainty_dilation`, and `--topology_uncertainty_boundary`. Use
+`--no_gaussian_correction` for the PointODE-only ablation and
+`--no_gaussian_topology_guard` to disable the final safety check.
+
+#### Persistent point-cloud topology with GUDHI
+
+The point trajectory is additionally tracked with GUDHI persistent homology.
+GUDHI was selected over giotto-tda because this workflow needs direct control of
+Rips persistence, persistence diagrams, bottleneck distances, fixed particle
+subsampling, and sparse/edge-collapse computation rather than a scikit-learn
+feature pipeline. It also supports the repository's Python 3.12 environment.
+
+The tracker applies deterministic farthest-point sampling once on the source
+cloud and follows those same particle identities through every PointODE state.
+For each requested homology dimension (H0 and H1 by default), it records feature
+count, essential count, total/max persistence, persistence entropy, and
+bottleneck distances to the previous state, source state, and observed target
+cloud. The combined persistence drift is converted to a scalar uncertainty and
+projected only onto the propagated-label boundary band before Gaussian fusion.
+
+Outputs are:
+
+- `pointcloud_topology_features.csv`
+- `pointcloud_topology_uncertainty.csv`
+- `pointcloud_persistence_diagrams.npz`
+
+Relevant options include `--topology_homology_dimensions 0 1`,
+`--topology_max_points 256`, `--topology_min_persistence 0.02`,
+`--topology_drift_scale 0.10`, and `--topology_boundary_radius 3`. Use
+`--no_pointcloud_topology_tracking` for an ablation without persistent homology.
+The point cap is important because a full Vietoris-Rips complex can grow very
+quickly with cloud size.
+
+#### Visualize final 4D predictions and propagated labels
+
+After point-cloud registration, create a time animation comparing the final
+prediction with each target frame:
+
+```bash
+python VisualizePointCloud4D.py \
+  --result_dir ./result_patient003_full/patient003 \
+  --output ./result_patient003_full/patient003/final_4d_comparison.gif \
+  --predicted_source auto \
+  --label_source auto \
+  --slice_axis z \
+  --duration 0.35
+```
+
+`auto` prefers uncertainty-corrected Gaussian frames and Gaussian probability
+labels, falling back to the dense PointODE warp and initially propagated labels.
+Each time step shows target, prediction, absolute error, target ground truth when
+available, prediction with propagated-label overlay, and the standalone label
+mask. For 3D volumes, omit `--slice_index` to select the slice with the largest
+propagated-label area, or specify a slice explicitly. Use an `.mp4` output path
+and `--fps` for video output.
 
 Sequential registration now keeps the 3D pipeline while supporting:
 
