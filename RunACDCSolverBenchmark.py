@@ -40,6 +40,7 @@ def build_registration_command(config, solver, device, savepath):
         "--slice_label", str(config.slice_label),
         "--time_channels", str(config.time_channels),
         "--time_encoding", config.time_encoding,
+        "--time_condition_scale", str(config.time_condition_scale),
         "--lambda_J", str(config.lambda_J),
         "--lambda_Jvol", str(config.lambda_Jvol),
         "--lambda_df", str(config.lambda_df),
@@ -193,6 +194,7 @@ if __name__ == "__main__":
     parser.add_argument("--velocity_scale", type=float, default=0.7)
     parser.add_argument("--time_channels", type=int, default=1)
     parser.add_argument("--time_encoding", type=str, default="raw", choices=["raw", "fourier"])
+    parser.add_argument("--time_condition_scale", type=float, default=0.0)
     parser.add_argument("--steps_per_interval", type=int, default=8)
     parser.add_argument("--no_adjoint", action="store_true")
     parser.add_argument("--epoches", type=int, default=800)

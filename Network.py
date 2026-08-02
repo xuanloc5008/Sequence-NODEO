@@ -9,12 +9,22 @@ from torch import nn
 from NeuralODE import ODEF
 
 
-def append_time_channels(x, t, time_channels, time_encoding="raw"):
+def _scaled_time(t, time_scale):
+    if time_scale is None:
+        return t
+    scale = float(time_scale)
+    if scale <= 0:
+        return t
+    return t / scale
+
+
+def append_time_channels(x, t, time_channels, time_encoding="raw", time_scale=1.0):
     if time_channels == 0:
         return x
     if t is None:
         t = torch.zeros((), dtype=x.dtype, device=x.device)
     t = torch.as_tensor(t, dtype=x.dtype, device=x.device).reshape(())
+    t = _scaled_time(t, time_scale)
     channels = []
     if time_encoding == "fourier":
         if time_channels >= 1:
@@ -33,12 +43,13 @@ def append_time_channels(x, t, time_channels, time_encoding="raw"):
     return torch.cat([x] + channels[:time_channels], dim=1)
 
 
-def make_time_features(num_points, t, time_channels, time_encoding, dtype, device):
+def make_time_features(num_points, t, time_channels, time_encoding, dtype, device, time_scale=1.0):
     if time_channels == 0:
         return None
     if t is None:
         t = torch.zeros((), dtype=dtype, device=device)
     t = torch.as_tensor(t, dtype=dtype, device=device).reshape(())
+    t = _scaled_time(t, time_scale)
     features = []
     if time_encoding == "fourier":
         if time_channels >= 1:
@@ -147,7 +158,7 @@ class AveragingKernel(torch.nn.Module):
 
 class BrainNet(ODEF):
     def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass, ds, bs,
-                 time_channels=0, time_encoding="raw"):
+                 time_channels=0, time_encoding="raw", time_scale=1.0):
         super(BrainNet, self).__init__()
         padding_mode = 'replicate'
         bias = True
@@ -158,6 +169,7 @@ class BrainNet(ODEF):
         self.smoothing_pass = smoothing_pass
         self.time_channels = time_channels
         self.time_encoding = time_encoding
+        self.time_scale = time_scale
         # self.enc_conv1 = nn.Conv3d(3, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
         self.enc_conv2 = nn.Conv3d(3 + self.time_channels, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
         self.enc_conv3 = nn.Conv3d(32, 32, kernel_size=3, stride=2, padding=1, padding_mode=padding_mode, bias=bias)
@@ -178,7 +190,7 @@ class BrainNet(ODEF):
             self.sk = GaussianKernel(win=smoothing_win, nsig=0.1, ndim=len(img_sz))
 
     def _append_time_channels(self, x, t):
-        return append_time_channels(x, t, self.time_channels, self.time_encoding)
+        return append_time_channels(x, t, self.time_channels, self.time_encoding, self.time_scale)
 
     def forward(self, x, t=None):
 
@@ -230,7 +242,8 @@ class ConvBlock(nn.Module):
 
 class ConvTimeNet(ODEF):
     def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass,
-                 time_channels=1, time_encoding="raw", base_channels=16, velocity_scale=1.0):
+                 time_channels=1, time_encoding="raw", time_scale=1.0,
+                 base_channels=16, velocity_scale=1.0):
         super(ConvTimeNet, self).__init__()
         self.img_sz = img_sz
         self.time_channels = time_channels
@@ -238,6 +251,7 @@ class ConvTimeNet(ODEF):
         self.smoothing_pass = smoothing_pass
         self.velocity_scale = velocity_scale
         self.time_encoding = time_encoding
+        self.time_scale = time_scale
 
         in_channels = 3 + self.time_channels
         c = base_channels
@@ -256,7 +270,7 @@ class ConvTimeNet(ODEF):
             self.sk = GaussianKernel(win=smoothing_win, nsig=0.1, ndim=len(img_sz))
 
     def _append_time_channels(self, x, t):
-        return append_time_channels(x, t, self.time_channels, self.time_encoding)
+        return append_time_channels(x, t, self.time_channels, self.time_encoding, self.time_scale)
 
     def forward(self, x, t=None):
         imgx, imgy, imgz = self.img_sz
@@ -283,8 +297,8 @@ class ConvTimeNet(ODEF):
 
 class MonaiUNetTimeNet(ODEF):
     def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass,
-                 time_channels=1, time_encoding="raw", channels=(16, 32, 64, 128), strides=(2, 2, 2),
-                 num_res_units=2, velocity_scale=1.0):
+                 time_channels=1, time_encoding="raw", time_scale=1.0,
+                 channels=(16, 32, 64, 128), strides=(2, 2, 2), num_res_units=2, velocity_scale=1.0):
         super(MonaiUNetTimeNet, self).__init__()
         try:
             from monai.networks.nets import UNet
@@ -301,6 +315,7 @@ class MonaiUNetTimeNet(ODEF):
         self.spatial_dims = len(img_sz)
         self.time_channels = time_channels
         self.time_encoding = time_encoding
+        self.time_scale = time_scale
         self.smoothing_kernel = smoothing_kernel
         self.smoothing_pass = smoothing_pass
         self.velocity_scale = velocity_scale
@@ -322,7 +337,7 @@ class MonaiUNetTimeNet(ODEF):
             self.sk = GaussianKernel(win=smoothing_win, nsig=0.1, ndim=self.spatial_dims)
 
     def _append_time_channels(self, x, t):
-        return append_time_channels(x, t, self.time_channels, self.time_encoding)
+        return append_time_channels(x, t, self.time_channels, self.time_encoding, self.time_scale)
 
     def _smooth_velocity(self, v):
         for _ in range(self.smoothing_pass):
@@ -492,7 +507,7 @@ class NestedGatedFusion3D(nn.Module):
 
 class NestedMorphTimeNet(ODEF):
     def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass,
-                 time_channels=1, time_encoding="raw", channels=(16, 32, 64),
+                 time_channels=1, time_encoding="raw", time_scale=1.0, channels=(16, 32, 64),
                  head_count=1, blocks_per_stage=1, velocity_scale=1.0):
         super(NestedMorphTimeNet, self).__init__()
         if len(img_sz) != 3:
@@ -502,6 +517,7 @@ class NestedMorphTimeNet(ODEF):
         self.img_sz = img_sz
         self.time_channels = time_channels
         self.time_encoding = time_encoding
+        self.time_scale = time_scale
         self.smoothing_pass = smoothing_pass
         self.velocity_scale = velocity_scale
         in_channels = 3 + self.time_channels
@@ -541,7 +557,7 @@ class NestedMorphTimeNet(ODEF):
         return v
 
     def forward(self, x, t=None):
-        x = append_time_channels(x, t, self.time_channels, self.time_encoding)
+        x = append_time_channels(x, t, self.time_channels, self.time_encoding, self.time_scale)
         e0 = self.enc0(self.patch0(x))
         e1 = self.enc1(self.patch1(e0))
         e2 = self.enc2(self.patch2(e1))
@@ -557,12 +573,14 @@ class NestedMorphTimeNet(ODEF):
 
 class PerVoxelMLPNet(ODEF):
     def __init__(self, img_sz, smoothing_kernel, smoothing_win, smoothing_pass,
-                 time_channels=1, time_encoding="raw", hidden_channels=128, hidden_layers=4,
+                 time_channels=1, time_encoding="raw", time_scale=1.0,
+                 hidden_channels=128, hidden_layers=4,
                  velocity_scale=1.0, chunk_size=262144):
         super(PerVoxelMLPNet, self).__init__()
         self.img_sz = img_sz
         self.time_channels = time_channels
         self.time_encoding = time_encoding
+        self.time_scale = time_scale
         self.smoothing_kernel = smoothing_kernel
         self.smoothing_pass = smoothing_pass
         self.velocity_scale = velocity_scale
@@ -582,7 +600,7 @@ class PerVoxelMLPNet(ODEF):
             self.sk = GaussianKernel(win=smoothing_win, nsig=0.1, ndim=len(img_sz))
 
     def _time_features(self, num_points, t, dtype, device):
-        return make_time_features(num_points, t, self.time_channels, self.time_encoding, dtype, device)
+        return make_time_features(num_points, t, self.time_channels, self.time_encoding, dtype, device, self.time_scale)
 
     def _smooth_velocity(self, v):
         for _ in range(self.smoothing_pass):

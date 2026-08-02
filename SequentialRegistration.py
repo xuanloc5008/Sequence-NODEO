@@ -72,6 +72,14 @@ def sequence_registration(config, device, sequence):
     sequence = torch.from_numpy(sequence).to(device).float().unsqueeze(1)
     moving = sequence[0:1]
     fixed = sequence[1:]
+    frame_times = build_frame_times(sequence.size(0),
+                                    adaptive=config.adaptive_time,
+                                    frame_intervals=config.frame_intervals).to(device)
+    if config.time_condition_scale > 0:
+        time_condition_scale = config.time_condition_scale
+    else:
+        time_span = torch.abs(frame_times[-1] - frame_times[0]).item()
+        time_condition_scale = max(time_span, 1.0)
 
     if config.network == "conv":
         network = ConvTimeNet(img_sz=im_shape,
@@ -80,6 +88,7 @@ def sequence_registration(config, device, sequence):
                               smoothing_pass=config.smoothing_pass,
                               time_channels=config.time_channels,
                               time_encoding=config.time_encoding,
+                              time_scale=time_condition_scale,
                               base_channels=config.base_channels,
                               velocity_scale=config.velocity_scale).to(device)
     elif config.network == "monai_unet":
@@ -89,6 +98,7 @@ def sequence_registration(config, device, sequence):
                                    smoothing_pass=config.smoothing_pass,
                                    time_channels=config.time_channels,
                                    time_encoding=config.time_encoding,
+                                   time_scale=time_condition_scale,
                                    channels=config.monai_channels,
                                    strides=config.monai_strides,
                                    num_res_units=config.monai_num_res_units,
@@ -100,6 +110,7 @@ def sequence_registration(config, device, sequence):
                                      smoothing_pass=config.smoothing_pass,
                                      time_channels=config.time_channels,
                                      time_encoding=config.time_encoding,
+                                     time_scale=time_condition_scale,
                                      channels=config.nestedmorph_channels,
                                      head_count=config.nestedmorph_heads,
                                      blocks_per_stage=config.nestedmorph_blocks,
@@ -111,6 +122,7 @@ def sequence_registration(config, device, sequence):
                                  smoothing_pass=config.smoothing_pass,
                                  time_channels=config.time_channels,
                                  time_encoding=config.time_encoding,
+                                 time_scale=time_condition_scale,
                                  hidden_channels=config.mlp_hidden_channels,
                                  hidden_layers=config.mlp_hidden_layers,
                                  velocity_scale=config.velocity_scale,
@@ -123,7 +135,8 @@ def sequence_registration(config, device, sequence):
                            ds=config.ds,
                            bs=config.bs,
                            time_channels=config.time_channels,
-                           time_encoding=config.time_encoding).to(device)
+                           time_encoding=config.time_encoding,
+                           time_scale=time_condition_scale).to(device)
 
     ode_train = SequentialNeuralODE(
         network,
@@ -139,10 +152,6 @@ def sequence_registration(config, device, sequence):
     st = SpatialTransformer(im_shape).to(device)
     grid = generate_grid_tensor(im_shape).unsqueeze(0).to(device)
     grid_voxel = (grid + 1.) / 2. * scale_factor
-    frame_times = build_frame_times(sequence.size(0),
-                                    adaptive=config.adaptive_time,
-                                    frame_intervals=config.frame_intervals).to(device)
-
     best_loss = None
     best = None
     for epoch in range(config.epoches):
@@ -180,6 +189,19 @@ def sequence_registration(config, device, sequence):
         loss_v = config.lambda_v * magnitude_loss(all_v)
         loss = loss_sim + loss_mse + loss_J + loss_Jvol + loss_df + loss_v
 
+        if not torch.isfinite(loss):
+            message = (
+                "Non-finite training loss at iteration %d. "
+                "This usually means the deformation field became unstable; try a smaller "
+                "--lr, --velocity_scale, or --STEP_SIZE, or use --ode_solver RK/ERK/RK4."
+                % (epoch + 1)
+            )
+            if best is not None:
+                print(message)
+                print("Returning best finite checkpoint with loss %.6f." % best_loss)
+                break
+            raise RuntimeError(message)
+
         optimizer.zero_grad()
         loss.backward()
         if config.grad_clip is not None and config.grad_clip > 0:
@@ -211,7 +233,7 @@ def sequence_registration(config, device, sequence):
     return best
 
 
-def save_sequence_result(savepath, result):
+def save_sequence_result(savepath, result, fixed_frames=None):
     os.makedirs(savepath, exist_ok=True)
     for i in range(result["dfs"].size(0)):
         df = result["dfs"][i:i + 1]
@@ -222,6 +244,32 @@ def save_sequence_result(savepath, result):
             df_np = df.permute(2, 3, 0, 1).detach().cpu().numpy()
         save_nii(df_np, os.path.join(savepath, "df_t%03d.nii.gz" % (i + 1)))
         save_nii(warped.detach().cpu().numpy(), os.path.join(savepath, "warped_t%03d.nii.gz" % (i + 1)))
+        if fixed_frames is not None:
+            save_nii(
+                np.asarray(fixed_frames[i], dtype=np.float32),
+                os.path.join(savepath, "fixed_t%03d.nii.gz" % (i + 1)),
+            )
+
+
+def save_fixed_label_frames(
+        savepath,
+        labels,
+        label_available,
+        selected_indices):
+    """Save target ground truth alongside fixed MRI only where it exists."""
+    for local_index, original_index in enumerate(selected_indices[1:], start=1):
+        original_index = int(original_index)
+        if (
+                original_index >= labels.shape[0]
+                or not label_available[original_index]):
+            continue
+        save_nii(
+            labels[original_index].astype(np.int16),
+            os.path.join(
+                savepath,
+                "fixed_label_t%03d.nii.gz" % local_index,
+            ),
+        )
 
 
 def save_per_frame_metrics(config, device, sequence, result, selected_indices, savepath):
@@ -518,6 +566,103 @@ def select_sequence_window(sequence, metadata, config):
     return sequence[selected_indices], source_idx, selected_indices
 
 
+def process_patient(config, device, patient_path):
+    sequence, metadata = load_preprocessed_sequence(patient_path)
+    patient_id = metadata["patient_id"]
+    sequence, source_idx, selected_indices = select_sequence_window(sequence, metadata, config)
+    sequence, resolved_slice_index = resolve_2d_slice(sequence, metadata, config)
+    print("---Sequential NODEO for %s---" % patient_id)
+    print("Input preprocessed shape:", sequence.shape, "ROI:", metadata["roi_start"], metadata["roi_stop"])
+    if resolved_slice_index is not None:
+        print("2D registration slice index:", resolved_slice_index)
+    print("Source frame index:", source_idx, "selected original frame indices:", selected_indices.tolist())
+    t = time.time()
+    result = sequence_registration(config, device, sequence)
+    runtime = time.time() - t
+    patient_savepath = os.path.join(config.savepath, patient_id)
+    save_sequence_result(
+        patient_savepath,
+        result,
+        fixed_frames=sequence[1:],
+    )
+    np.savetxt(os.path.join(patient_savepath, "selected_frame_indices.txt"), selected_indices, fmt="%d")
+    if config.per_frame_eval:
+        metrics_path = save_per_frame_metrics(config, device, sequence, result, selected_indices, patient_savepath)
+        print("---Per-frame metrics saved: %s---" % metrics_path)
+    if "labels" in metadata:
+        eval_labels_data, eval_voxel_spacing = label_sequence_for_registration(metadata, config, resolved_slice_index)
+        save_fixed_label_frames(
+            patient_savepath,
+            eval_labels_data,
+            metadata["label_available"],
+            selected_indices,
+        )
+        evaluate_sequence_labels(
+            config,
+            device,
+            result,
+            eval_labels_data,
+            metadata["label_available"],
+            selected_indices,
+            patient_savepath,
+            voxel_spacing=eval_voxel_spacing,
+        )
+    if config.gif_dir is not None:
+        from VisualizeRegistrationGIF import save_registration_gif
+        gif_path = os.path.join(config.gif_dir, "%s_registration.gif" % patient_id)
+        save_registration_gif(
+            sequence_npz=patient_path,
+            result_dir=patient_savepath,
+            output=gif_path,
+            slice_index=config.gif_slice,
+            duration=config.gif_duration,
+            frame_indices=selected_indices,
+            overlay_labels=config.gif_overlay_labels,
+            overlay_alpha=config.gif_overlay_alpha,
+            contour_only=config.gif_label_contours,
+            show_label_masks=config.gif_show_label_masks,
+            smooth_predicted_labels=config.gif_smooth_predicted_labels,
+            predicted_label_smoothing_sigma=config.gif_predicted_label_smoothing_sigma,
+            include_source_frame=config.gif_include_source_frame,
+        )
+        print("---GIF Saved: %s---" % gif_path)
+    if config.save_motion_gif:
+        from VisualizeRegistrationGIF import save_registration_gif
+        gif_dir = config.motion_gif_dir if config.motion_gif_dir is not None else patient_savepath
+        gif_path = os.path.join(gif_dir, "%s_motion.gif" % patient_id)
+        save_registration_gif(
+            sequence_npz=patient_path,
+            result_dir=patient_savepath,
+            output=gif_path,
+            slice_index=config.motion_gif_slice,
+            duration=config.gif_duration,
+            frame_indices=selected_indices,
+            overlay_labels=config.gif_overlay_labels,
+            overlay_alpha=config.gif_overlay_alpha,
+            contour_only=config.gif_label_contours,
+            show_label_masks=config.gif_show_label_masks,
+            smooth_predicted_labels=config.gif_smooth_predicted_labels,
+            predicted_label_smoothing_sigma=config.gif_predicted_label_smoothing_sigma,
+            include_source_frame=config.gif_include_source_frame,
+        )
+        print("---Motion GIF Saved: %s---" % gif_path)
+    if config.panel_dir is not None:
+        from VisualizeRegistrationPanel import save_registration_panels
+        panel_savepath = os.path.join(config.panel_dir, patient_id)
+        outputs = save_registration_panels(
+            sequence_npz=patient_path,
+            result_dir=patient_savepath,
+            output_dir=panel_savepath,
+            slice_index=config.panel_slice,
+            frame_indices=selected_indices,
+            max_panels=config.max_panels,
+        )
+        print("---Panel PNG Saved: %d files in %s---" % (len(outputs), panel_savepath))
+    print("Best loss: %.6f" % result["loss"])
+    print("Sequential Registration Running Time:", runtime)
+    print("---Results Saved: %s---" % patient_savepath)
+
+
 def main(config):
     device = torch.device(config.device)
     patient_paths = iter_patient_paths(config.sequence_patterns)
@@ -527,91 +672,28 @@ def main(config):
     if len(patient_paths) == 0:
         raise FileNotFoundError("No preprocessed sequence files matched: %s" % config.sequence_patterns)
 
+    failed_patients = []
     for patient_path in patient_paths:
-        sequence, metadata = load_preprocessed_sequence(patient_path)
-        patient_id = metadata["patient_id"]
-        sequence, source_idx, selected_indices = select_sequence_window(sequence, metadata, config)
-        sequence, resolved_slice_index = resolve_2d_slice(sequence, metadata, config)
-        print("---Sequential NODEO for %s---" % patient_id)
-        print("Input preprocessed shape:", sequence.shape, "ROI:", metadata["roi_start"], metadata["roi_stop"])
-        if resolved_slice_index is not None:
-            print("2D registration slice index:", resolved_slice_index)
-        print("Source frame index:", source_idx, "selected original frame indices:", selected_indices.tolist())
-        t = time.time()
-        result = sequence_registration(config, device, sequence)
-        runtime = time.time() - t
-        patient_savepath = os.path.join(config.savepath, patient_id)
-        save_sequence_result(patient_savepath, result)
-        np.savetxt(os.path.join(patient_savepath, "selected_frame_indices.txt"), selected_indices, fmt="%d")
-        if config.per_frame_eval:
-            metrics_path = save_per_frame_metrics(config, device, sequence, result, selected_indices, patient_savepath)
-            print("---Per-frame metrics saved: %s---" % metrics_path)
-        if "labels" in metadata:
-            eval_labels_data, eval_voxel_spacing = label_sequence_for_registration(metadata, config, resolved_slice_index)
-            evaluate_sequence_labels(
-                config,
-                device,
-                result,
-                eval_labels_data,
-                metadata["label_available"],
-                selected_indices,
-                patient_savepath,
-                voxel_spacing=eval_voxel_spacing,
-            )
-        if config.gif_dir is not None:
-            from VisualizeRegistrationGIF import save_registration_gif
-            gif_path = os.path.join(config.gif_dir, "%s_registration.gif" % patient_id)
-            save_registration_gif(
-                sequence_npz=patient_path,
-                result_dir=patient_savepath,
-                output=gif_path,
-                slice_index=config.gif_slice,
-                duration=config.gif_duration,
-                frame_indices=selected_indices,
-                overlay_labels=config.gif_overlay_labels,
-                overlay_alpha=config.gif_overlay_alpha,
-                contour_only=config.gif_label_contours,
-                show_label_masks=config.gif_show_label_masks,
-                smooth_predicted_labels=config.gif_smooth_predicted_labels,
-                predicted_label_smoothing_sigma=config.gif_predicted_label_smoothing_sigma,
-                include_source_frame=config.gif_include_source_frame,
-            )
-            print("---GIF Saved: %s---" % gif_path)
-        if config.save_motion_gif:
-            from VisualizeRegistrationGIF import save_registration_gif
-            gif_dir = config.motion_gif_dir if config.motion_gif_dir is not None else patient_savepath
-            gif_path = os.path.join(gif_dir, "%s_motion.gif" % patient_id)
-            save_registration_gif(
-                sequence_npz=patient_path,
-                result_dir=patient_savepath,
-                output=gif_path,
-                slice_index=config.motion_gif_slice,
-                duration=config.gif_duration,
-                frame_indices=selected_indices,
-                overlay_labels=config.gif_overlay_labels,
-                overlay_alpha=config.gif_overlay_alpha,
-                contour_only=config.gif_label_contours,
-                show_label_masks=config.gif_show_label_masks,
-                smooth_predicted_labels=config.gif_smooth_predicted_labels,
-                predicted_label_smoothing_sigma=config.gif_predicted_label_smoothing_sigma,
-                include_source_frame=config.gif_include_source_frame,
-            )
-            print("---Motion GIF Saved: %s---" % gif_path)
-        if config.panel_dir is not None:
-            from VisualizeRegistrationPanel import save_registration_panels
-            panel_savepath = os.path.join(config.panel_dir, patient_id)
-            outputs = save_registration_panels(
-                sequence_npz=patient_path,
-                result_dir=patient_savepath,
-                output_dir=panel_savepath,
-                slice_index=config.panel_slice,
-                frame_indices=selected_indices,
-                max_panels=config.max_panels,
-            )
-            print("---Panel PNG Saved: %d files in %s---" % (len(outputs), panel_savepath))
-        print("Best loss: %.6f" % result["loss"])
-        print("Sequential Registration Running Time:", runtime)
-        print("---Results Saved: %s---" % patient_savepath)
+        patient_id = patient_id_from_sequence_path(patient_path)
+        if config.skip_existing and os.path.exists(os.path.join(config.savepath, patient_id, "selected_frame_indices.txt")):
+            print("---Skipping %s: existing result found---" % patient_id)
+            continue
+        try:
+            process_patient(config, device, patient_path)
+        except Exception as exc:
+            if not config.continue_on_error:
+                raise
+            failed_patients.append((patient_id, str(exc)))
+            print("---Patient %s failed and was skipped: %s---" % (patient_id, exc))
+
+    if failed_patients:
+        os.makedirs(config.savepath, exist_ok=True)
+        failed_path = os.path.join(config.savepath, "failed_patients.csv")
+        with open(failed_path, "w") as f:
+            f.write("patient_id,error\n")
+            for patient_id, error in failed_patients:
+                f.write("%s,%s\n" % (patient_id, error.replace(",", ";")))
+        print("---Failed patients saved: %s---" % failed_path)
 
 
 if __name__ == '__main__':
@@ -621,6 +703,10 @@ if __name__ == '__main__':
     parser.add_argument("--patient_ids", type=str, nargs="+", default=None,
                         help="Run only selected patients, e.g. --patient_ids patient001 patient014.")
     parser.add_argument("--max_patients", type=int, default=None)
+    parser.add_argument("--continue_on_error", action="store_true",
+                        help="Skip failed patients and write failed_patients.csv instead of stopping the whole batch.")
+    parser.add_argument("--skip_existing", action="store_true",
+                        help="Skip patients whose result directory already contains selected_frame_indices.txt.")
     parser.add_argument("--source_frame", type=str, default="first", choices=["first", "ed", "es"])
     parser.add_argument("--source_frame_index", type=int, default=None)
     parser.add_argument("--target_frame", type=str, default="none", choices=["none", "ed", "es"],
@@ -663,6 +749,8 @@ if __name__ == '__main__':
     parser.add_argument("--time_channels", type=int, default=1)
     parser.add_argument("--time_encoding", type=str, default="raw", choices=["raw", "fourier"],
                         help="raw uses t,t^2,... matching v_theta(phi,t); fourier keeps the older t,sin(t),cos(t) encoding.")
+    parser.add_argument("--time_condition_scale", type=float, default=0.0,
+                        help="Divide t before appending time channels. Use 0 for auto-normalization by the selected sequence duration.")
     parser.add_argument("--smoothing_kernel", type=str, default="AK")
     parser.add_argument("--smoothing_win", type=int, default=5)
     parser.add_argument("--smoothing_pass", type=int, default=1)

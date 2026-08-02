@@ -3,3 +3,12 @@ preprocessed_sequences/
 previews/
 *.zip
 -Extended-Stability-Runge-Kutta-Methods-for-Neural-ODEs/
+__pycache__/
+*.py[cod]
+.DS_Store
+.ipynb_checkpoints/
+patient*/
+preprocessed_acdc_paper_test/
+preprocessed_acdc_all/
+preprocessed_acdc_all_previews/
+result*/

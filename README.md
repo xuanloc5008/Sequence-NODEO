@@ -48,6 +48,104 @@ Sequential registration now keeps the 3D pipeline while supporting:
 - NestedMorph-style 3D attention velocity fields can be enabled with `--network nestedmorph`; this keeps NODEO's Neural ODE integration and uses a NestedMorph attention backbone only to predict `v_theta(phi,t)`
 - label propagation/evaluation outputs when labels exist in the preprocessed `.npz`: `warped_labels_sequence.nii.gz`, `label_metrics.csv`, and `jacobian_metrics.csv`
 
+### NODEO topology-to-sector correction
+
+The focused label-correction workflow is:
+
+```text
+NODEO registration
+  -> per-frame/per-slice Myo topology detection
+  -> divide Myo around its own centroid into n angular sectors
+  -> integrate the physical area of every sector
+  -> circular sliding-window interpolation over N sectors
+  -> reconstruct Myo without RV/LV constraints
+  -> smooth the inner and outer Myo contours
+  -> fill the complete central cavity with LV
+  -> protect corrected Myo/LV
+  -> propagate corrected RV from frame t-1 through relative NODEO deformation
+  -> fuse propagated RV with spatially supported raw RV at frame t
+  -> fall back to Myo/LV anchor-affine propagation if NODEO fields are absent
+  -> connect only nearby supported fragments inside a narrow raw-RV corridor
+  -> skip geodesic/SDF processing for small RV masks
+  -> locally signed-distance smooth larger RV masks with geometric acceptance checks
+  -> attach labels in RV -> LV -> Myo priority order
+```
+
+Run it on the propagated 3D label frames after NODEO:
+
+```bash
+python SectorCorrectNODEOLabels.py \
+  --input ./result_sequence/patient105/warped_labels_sequence.nii.gz \
+  --output_dir ./result_sequence/patient105/nodeo_sector_corrected \
+  --n_sectors 72 \
+  --window_size 7 \
+  --contour_window 9 \
+  --rv_closing_radius 1 \
+  --rv_max_connection_distance 3 \
+  --rv_corridor_radius 2 \
+  --rv_min_fragment_area 2 \
+  --rv_small_area_threshold 30 \
+  --rv_sdf_sigma 0.5 \
+  --rv_temporal_weight 0.85 \
+  --rv_temporal_max_area_change 0.15 \
+  --rv_temporal_max_scale_step 0.15 \
+  --pixel_spacing 1.8 1.8 \
+  --save_gif \
+  --gif_background_dir ./result_sequence/patient105 \
+  --gif_slice 5
+```
+
+For sector \(k\), the script evaluates the discrete physical-area integral
+\(A_k = \int_{\Omega_k} 1_{\mathrm{myo}}(x,y)\,dA\), using the in-plane pixel
+spacing as the quadrature element. The N-sector window then slides circularly
+over the complete area profile. Every slice containing Myo is interpolated
+whether or not topology marked it as an error; there is no outlier classifier
+or threshold. RV and LV do not constrain the sector candidates, center, area
+integral, or Myo reconstruction. They are attached only after Myo correction,
+then the inner and outer Myo radial profiles are smoothed with
+`--contour_window`. The complete region inside the smoothed inner contour is
+assigned to LV. RV is corrected afterwards, and Myo is written last so it wins
+every RV/LV intersection. Topology is retained as before/after diagnostics in
+`sector_topology_slice_metrics.csv`, with the workflow status determined only
+from Myo topology. A Myo-only cleanup keeps one connected component and one
+central cavity for ventricular ring slices; apical Myo disks remain valid.
+
+RV correction is sequential. After corrected Myo and filled LV are protected,
+the corrected RV at frame `t-1` is warped into frame `t`. When `df_t*.nii.gz`
+fields are available, the code solves the relative map between NODEO's two
+source-to-target transformations and propagates the complete 3D RV, including
+motion through slices. The field directory is inferred from the input label
+directory when its field count matches, or can be supplied explicitly with
+`--rv_deformation_dir`. Without complete fields, propagation falls back to a
+per-slice affine estimated from the Myo/LV center and area.
+
+The propagated temporal prior is fused with only the current raw RV supported
+near that prior. `--rv_temporal_weight` controls the prior weight, while
+`--rv_temporal_max_area_change` bounds sudden area collapse between adjacent
+frames. This temporal branch runs before the raw-only topology branch, so even
+a current RV with valid `(beta0, beta1) = (1, 0)` is corrected when temporal
+evidence exists. Remaining fragment repair is restricted to a narrow corridor
+that cannot cross Myo/LV. The slice CSV records temporal reference availability,
+method, relative IoU, shift, scale, raw IoU, centroid shift, and area error.
+
+The corrected labels are written to
+`warped_labels_sequence_sector_corrected.nii.gz`, and the integrated
+before/interpolated/after area of every sector is recorded in
+`sector_area_interpolation_metrics.csv`. If `--pixel_spacing` is omitted, the
+script reads it from the NIfTI header.
+
+With `--save_gif`, the workflow also writes
+`nodeo_sector_correction.gif`. Its first two columns are the original
+propagated NODEO label and the corrected label. Supplying
+`--gif_background_dir` overlays both label contours on the corresponding
+`warped_t*.nii.gz` MRI frames; without it, the GIF contains standalone color
+label masks. A third `FIXED` column is added when `fixed_t*.nii.gz` frames are
+found in that directory or supplied through `--gif_fixed_dir`. Ground-truth
+`fixed_label_t*.nii.gz` contours are overlaid only for frames where those
+files exist. New sequential registration runs save fixed MRI frames and
+available fixed labels automatically. Use `--gif_output`, `--gif_slice`,
+`--gif_duration`, and `--gif_scale` to configure the output.
+
 Example using ESRK-15 and the per-voxel MLP:
 
 ```bash

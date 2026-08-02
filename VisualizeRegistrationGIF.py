@@ -209,7 +209,8 @@ def load_label_data(data):
 def save_registration_gif(sequence_npz, result_dir, output, slice_index=None, duration=0.35, frame_indices=None,
                           overlay_labels=False, overlay_alpha=0.45, contour_only=False,
                           show_label_masks=False, smooth_predicted_labels=False,
-                          predicted_label_smoothing_sigma=0.8, include_source_frame=False):
+                          predicted_label_smoothing_sigma=0.8, include_source_frame=False,
+                          fixed_overlay_predicted_labels=False):
     try:
         import imageio.v2 as imageio
     except ImportError as exc:
@@ -276,6 +277,8 @@ def save_registration_gif(sequence_npz, result_dir, output, slice_index=None, du
             fixed_label = labels[frame_indices[idx], :, :, slice_index]
         if label_requested and warped_labels is not None:
             predicted_label = warped_labels[idx - 1, :, :, slice_index]
+        if fixed_overlay_predicted_labels and predicted_label is not None and fixed_label is None:
+            fixed_label = predicted_label
         gif_frames.append(make_frame(
             source,
             predicted,
@@ -314,6 +317,7 @@ def main(config):
         smooth_predicted_labels=config.smooth_predicted_labels,
         predicted_label_smoothing_sigma=config.predicted_label_smoothing_sigma,
         include_source_frame=config.include_source_frame,
+        fixed_overlay_predicted_labels=config.fixed_overlay_predicted_labels,
     )
     print("Saved GIF:", output)
     print("frames:", num_frames)
@@ -347,4 +351,6 @@ if __name__ == "__main__":
     parser.add_argument("--smooth_predicted_labels", action="store_true")
     parser.add_argument("--predicted_label_smoothing_sigma", type=float, default=0.8)
     parser.add_argument("--include_source_frame", action="store_true")
+    parser.add_argument("--fixed_overlay_predicted_labels", action="store_true",
+                        help="When fixed GT is unavailable, draw the predicted propagated label on the FIXED image column.")
     main(parser.parse_args())

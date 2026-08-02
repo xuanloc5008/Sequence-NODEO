@@ -105,6 +105,7 @@ if __name__ == "__main__":
     parser.add_argument("--velocity_scale", type=float, default=0.7)
     parser.add_argument("--time_channels", type=int, default=1)
     parser.add_argument("--time_encoding", type=str, default="raw", choices=["raw", "fourier"])
+    parser.add_argument("--time_condition_scale", type=float, default=0.0)
     parser.add_argument("--smoothing_kernel", type=str, default="AK")
     parser.add_argument("--smoothing_win", type=int, default=5)
     parser.add_argument("--smoothing_pass", type=int, default=1)
