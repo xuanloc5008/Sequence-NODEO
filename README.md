@@ -1,7 +1,49 @@
 ## NODEO-DIR
 [CVPR 2022] NODEO: A Neural Ordinary Differential Equation Based Optimization Framework for Deformable Image Registration
-## Usage
-Run Registration.py
+## Unified ED-to-ES workflow
+
+`run_pointode_pipeline.sh` is the authoritative entrypoint for preprocessing,
+PointODE registration, post-processing, visualization, and ablation. A complete
+run from raw ACDC NIfTI is:
+
+```bash
+./run_pointode_pipeline.sh \
+  --raw /workspace/ACDC/database/testing/patient110/patient110_4d.nii.gz \
+  --run-dir /workspace/NODEO_runs/patient110/final_run \
+  --mode full
+```
+
+Run the four post-processing ablations from one shared registration:
+
+```bash
+./run_pointode_pipeline.sh \
+  --raw /workspace/ACDC/database/testing/patient110/patient110_4d.nii.gz \
+  --run-dir /workspace/NODEO_runs/patient110/ablation \
+  --mode ablation
+```
+
+The scenarios are `raw`, `raw_gaussian`, `raw_sector`, and
+`raw_gaussian_sector_contour`. Run only one with `--mode ablation --scenario
+raw_sector`. Individual pipeline stages use `--mode preprocess`, `register`,
+`gaussian`, `sector`, `contour`, or `visualize`. Use `--raw-result DIR` and
+`--sequence-npz FILE` to reuse an existing registration.
+
+The default production preset is CUDA, 12,288 points, 1,200 epochs, multi-scale
+dense NCC, direct endpoint loss, class-balanced cardiac edge NCC, plateau LR
+scheduling, source-labelled slices only, Gaussian sigmas `0.6 0.9 1.2`, 72 MYO
+sectors, signed-distance contour sigma `0.8`, and at least 12 RV-MYO contact
+pixels. Environment variables such as `NUM_POINTS`, `EPOCHES`, `DEVICE`,
+`ANATOMY_GAUSSIAN_SIGMA`, and `RV_MYO_MIN_CONTACT_PIXELS` override the preset.
+
+Outputs are organized under `results/raw/` and `results/ablation/`. The shared
+comparison is `results/ablation/ablation_summary.csv`; each scenario also gets
+one 2x3 registration/label GIF per source-labelled Z slice.
+
+`run_ed_to_es_gaussian_test.sh` remains only as a compatibility shim. The
+bidirectional/full-cycle research workflow remains available separately through
+`run_patient_pointode_end_to_end.sh`.
+
+## Detailed usage
 
 For sequence-aware NODEO on ACDC 4D NIfTI files, first preprocess each raw patient sequence into a cropped normalized sequence file:
 
@@ -118,8 +160,66 @@ python PointCloudSequentialRegistration.py \
 Every cropped frame is represented by normalized grid coordinates plus
 intensity and gradient-magnitude features. The source particles are integrated
 through all observation times, while feature-aware Chamfer matching at every
-frame constrains one shared trajectory. This remains test-time, sequence-specific
-optimization; it does not train a registration model across patients.
+frame constrains one shared trajectory. The optimizer can additionally splat the
+PointODE displacement to a differentiable dense grid and minimize local NCC at
+multiple in-plane scales. A direct endpoint term gives the requested ED/ES frame
+extra weight:
+
+`L = mean(Chamfer_t) + lambda_dense_ncc * mean(NCC_t) + lambda_cardiac_edge_ncc * mean(EdgeNCC_t | ROI_ED) + lambda_endpoint * (Chamfer_T + NCC_T + lambda_cardiac_edge_ncc * EdgeNCC_T) + regularizers`.
+
+Enable it with:
+
+```bash
+--lambda_dense_ncc 0.10 --lambda_endpoint 0.20 \
+--lambda_cardiac_edge_ncc 0.10 \
+--ncc_scales 1 2 4 --ncc_window 5 --dense_splat_sigma 1.5 \
+--cardiac_roi_dilation 8 --cardiac_roi_soft_sigma 1.5
+```
+
+For class-balanced cardiac optimization, split the source-label ROI into
+independent RV/MYO/LV channels and reserve an equal source-point quota on each
+class boundary:
+
+```bash
+--cardiac_edge_labels 1 2 3 \
+--cardiac_edge_class_weights 2 1 1 \
+--class_boundary_sampling \
+--class_boundary_labels 1 2 3 \
+--class_boundary_fraction 0.75 \
+--class_boundary_weights 1 1 1
+```
+
+The weights are normalized internally. `2 1 1` gives the weaker RV class half
+of the classwise edge objective while still evaluating MYO and LV independently.
+Boundary quotas are applied only to the known source ED/ES mask; target-frame
+ground truth is never sampled or used by the loss. Training logs report
+`cardiac_edge_ncc_by_class` so a class can no longer be hidden by the mean.
+
+Long registration runs can use a real loss-driven learning-rate scheduler:
+
+```bash
+--lr_scheduler plateau --lr_scheduler_factor 0.5 \
+--lr_scheduler_patience 40 --lr_scheduler_threshold 1e-5 \
+--min_learning_rate 0.00005 --early_stopping_patience 160
+```
+
+`ReduceLROnPlateau` observes the complete registration objective. The log prints
+the active learning rate on every status line and emits a separate message on
+each reduction.
+
+The standalone CLI defaults the new weights to zero for backward compatibility;
+both provided bash workflows enable them with the values above. Global intensity
+NCC remains label-free. Cardiac edge NCC uses only the known source ED/ES label
+to define a dilated soft ROI; the target label is never used by optimization.
+The final image and label warp defaults to `--dense_field_mode gaussian`, exactly
+matching the differentiable displacement splat used during training. Use
+`--dense_field_mode knn` only for an explicit legacy ablation. This remains
+test-time, sequence-specific optimization; it does not train a registration model
+across patients.
+
+`run_patient_pointode_end_to_end.sh` now uses the anchored bidirectional mode by
+default (`REGISTRATION_MODE=bidirectional`). Set `REGISTRATION_MODE=full_cycle`
+only to reproduce the older single-trajectory full-cycle ablation.
 
 At the end of each patient run, the command now automatically writes
 `final_label_propagation.gif` inside that patient's result directory. The GIF
@@ -144,6 +244,116 @@ field so the command writes outputs compatible with the image pipeline:
 - `warped_labels_sequence.nii.gz` and `label_metrics.csv` when labels exist
 - `pointcloud_trajectory.npz` containing the sampled clouds and continuous states
 
+#### Merge independent ED->ES and ES->ED PointODE runs
+
+For a complete cardiac cycle, optimize the two physiologic arcs independently
+and merge them with the observed ED/ES frames as hard anchors. The predicted
+endpoint from each run is retained for QC but never replaces an available ED or
+ES ground-truth label:
+
+```bash
+python MergeBidirectionalPointCloudResults.py \
+  --sequence_npz /workspace/NODEO_runs/patient106/preprocessed/patient106_sequence.npz \
+  --ed_to_es_dir /workspace/NODEO_runs/patient106/results/ed_to_es_ablation/patient106 \
+  --es_to_ed_dir /workspace/NODEO_runs/patient106/results/es_to_ed_ablation/patient106 \
+  --output_dir /workspace/NODEO_runs/patient106/results/bidirectional_merged/patient106 \
+  --slice_axis z \
+  --gif_duration 0.35
+```
+
+The command verifies that the first run follows the forward ED-to-ES interval
+and the second follows the wrapped ES-to-ED interval. It writes:
+
+- `merged_target_sequence.nii.gz`, `merged_predicted_sequence.nii.gz`, and
+  `merged_labels_sequence.nii.gz` for the full sequence
+- `merge_manifest.csv`, recording whether every frame is an ED/ES anchor or
+  came from one of the two PointODE runs
+- `endpoint_metrics.csv`, evaluating the excluded ED/ES endpoint predictions
+- `temporal_transition_qc.csv`, including cyclic volume and centroid jumps at
+  the ED/ES seams
+- `topology_qc.csv`, with per-frame slice topology and 3D component counts
+- `merged_pointcloud_topology_features.csv` and
+  `merged_pointcloud_topology_uncertainty.csv`, re-indexing the GUDHI diagnostics
+  from both directional runs when those files are present
+- `bidirectional_label_propagation.gif`, using the same target/prediction/error/
+  propagated-label panel as the single-direction visualizer
+- `gaussian_topology_corrected_labels_sequence.nii.gz` and its final-output alias
+  `final_labels_sequence.nii.gz`
+- `gaussian_label_probabilities.npz`, `gaussian_splat_topology_metrics.csv`,
+  `gaussian_temporal_transition_qc.csv`, and `gaussian_topology_qc.csv`
+- `bidirectional_gaussian_label_propagation.gif`, comparing the final corrected
+  labels against the target sequence
+
+For the current point-cloud model, use `--no_gaussian_correction` in both
+directional runs so the merge consumes the raw dense PointODE warp. The merge
+then applies a separate conservative dense Gaussian splatting stage: every
+labelled voxel contributes to a Gaussian class-density field, RV/LV/MYO
+candidates are reconstructed with cardiac topology constraints, and a candidate
+is accepted only if it improves topology without exceeding overlap and
+per-class volume-change limits. ED and ES anchors are copied exactly and can
+never be changed. Raw merged labels are also retained for comparison.
+
+Default Gaussian sigma candidates are `0.6 0.9 1.2` voxels. Tune the safety
+limits with `--gaussian_max_volume_change`, `--gaussian_min_invalid_dice`, and
+`--gaussian_min_valid_dice`, or disable this post-merge stage with
+`--no_gaussian_splatting`.
+
+#### One-direction ED-to-ES + Gaussian ablation
+
+Run the one-direction raw propagation test with the provided wrapper. It now
+defaults to 8,192 points and does not apply Gaussian topology postprocessing:
+
+```bash
+./run_ed_to_es_gaussian_test.sh \
+  /workspace/NODEO_runs/patient106/preprocessed/patient106_sequence.npz \
+  /workspace/NODEO_runs/patient106/results/ed_to_es_gaussian_test
+```
+
+Inspect `pointode_raw/<patient>/label_metrics.csv` first. Once raw Dice is
+acceptable, opt into Gaussian topology correction with `RUN_GAUSSIAN=1`.
+The wrapper still refuses Gaussian when mean raw endpoint Dice is below `0.60`;
+override that explicit gate with `MIN_RAW_DICE_FOR_GAUSSIAN` only for an ablation:
+
+```bash
+RUN_GAUSSIAN=1 ./run_ed_to_es_gaussian_test.sh \
+  /workspace/NODEO_runs/patient106/preprocessed/patient106_sequence.npz \
+  /workspace/NODEO_runs/patient106/results/ed_to_es_gaussian_retest
+```
+
+Both bash workflows enable class-balanced sampling/loss and the plateau
+scheduler by default. They accept direct environment overrides, for example:
+
+```bash
+NUM_POINTS=12288 EPOCHES=1200 \
+CARDIAC_EDGE_CLASS_WEIGHTS="2 1 1" \
+CLASS_BOUNDARY_SAMPLING=1 CLASS_BOUNDARY_FRACTION=0.75 \
+LR_SCHEDULER=plateau LR_SCHEDULER_PATIENCE=40 \
+LR_SCHEDULER_FACTOR=0.5 MIN_LEARNING_RATE=0.00005 \
+./run_ed_to_es_gaussian_test.sh /path/patient_sequence.npz /path/output
+```
+
+When `RUN_GAUSSIAN=1`, the one-direction wrapper now runs the existing sector
+correction after Gaussian splatting by default (`RUN_SECTOR_CORRECTION=1`). It
+smooths the inner and outer MYO contours, fills the LV cavity, and uses the
+PointODE `df_t*.nii.gz` sequence for conservative temporal RV repair. Gaussian
+outputs are retained unchanged; post-sector outputs are written under
+`gaussian/<patient>/sector_myo_correction/`. Relevant overrides are
+`SECTOR_N_SECTORS`, `SECTOR_WINDOW_SIZE`, `SECTOR_CONTOUR_WINDOW`, and
+`SECTOR_PIXEL_SPACING`. Set `RUN_SECTOR_CORRECTION=0` for a Gaussian-only
+ablation.
+
+Only the ED source is preserved as an anchor in this ablation. When Gaussian is
+enabled, the propagated
+ES prediction is corrected rather than replaced with ES ground truth, so
+`gaussian_label_metrics.csv` remains a valid endpoint evaluation. The wrapper
+automatically writes two complementary views:
+
+- `ed_to_es_gaussian_label_propagation.gif` uses the middle axial slice of the
+  cropped volume (`z = Z // 2`).
+- `ed_to_es_gaussian_pointcloud_4d.gif` renders the complete 3D crop through
+  time. Its default `dense` sampling uses every voxel; reduce it with
+  `--pointcloud_sampling gradient --pointcloud_num_points 4096` when needed.
+
 Use `--point_sampling dense --num_points 0` only for small crops. KNN construction
 and Chamfer matching scale poorly with very large dense 3D clouds; the default
 gradient-weighted sampling reconstructs a dense field with KNN interpolation.
@@ -151,7 +361,9 @@ Labels do not affect point sampling by default, so registration remains
 unsupervised. `--retain_source_label_points` is available for experiments where
 coverage of a small labelled anatomy is more important than that constraint.
 
-After initial label propagation, Gaussian correction is enabled by default:
+The standalone directional registration command also contains the earlier
+sparse-point Gaussian correction, enabled by default unless
+`--no_gaussian_correction` is passed:
 
 ```text
 PointODE propagated label

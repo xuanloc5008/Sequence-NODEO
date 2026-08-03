@@ -8,7 +8,9 @@ import numpy as np
 from VisualizePointCloudSequence4D import (
     convert_preprocessed_sequence_to_clouds,
     save_observed_pointcloud_animation,
+    save_propagated_pointcloud_animation,
 )
+from Utils import save_nii
 
 
 class ObservedPointCloudSequenceVisualizationTests(unittest.TestCase):
@@ -59,6 +61,39 @@ class ObservedPointCloudSequenceVisualizationTests(unittest.TestCase):
             self.assertEqual(summary["frame_count"], 3)
             self.assertEqual(summary["point_count"], 35)
             self.assertEqual(len(imageio.mimread(output)), 3)
+
+    def test_writes_full_volume_corrected_label_pointcloud_gif(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shape = (5, 6, 3)
+            corrected = np.zeros((2,) + shape, dtype=np.int16)
+            corrected[:, 1:4, 2:5, 1:] = 3
+            for local_index in range(1, 3):
+                frame = np.full(shape, local_index, dtype=np.float32)
+                save_nii(frame, os.path.join(directory, "fixed_t%03d.nii.gz" % local_index))
+                save_nii(frame, os.path.join(directory, "warped_t%03d.nii.gz" % local_index))
+            save_nii(
+                np.zeros_like(corrected),
+                os.path.join(directory, "warped_labels_sequence.nii.gz"),
+            )
+            corrected_path = os.path.join(directory, "corrected_labels.nii.gz")
+            save_nii(corrected, corrected_path)
+            output = os.path.join(directory, "corrected_cloud.gif")
+
+            _, frame_count, point_count = save_propagated_pointcloud_animation(
+                result_dir=directory,
+                output=output,
+                predicted_source="warped",
+                label_path_override=corrected_path,
+                label_name_override="corrected",
+                num_points=0,
+                sampling="dense",
+                duration=0.02,
+                point_size=1.0,
+            )
+
+            self.assertEqual(frame_count, 2)
+            self.assertEqual(point_count, int(np.prod(shape)))
+            self.assertEqual(len(imageio.mimread(output)), 2)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from GaussianSplattingCorrection import (
 )
 from PointCloudRegistration import (
     normalized_to_voxel,
+    point_trajectory_to_gaussian_backward_field,
     point_trajectory_to_dense_backward_field,
     sequence_pointcloud_registration,
     warp_with_backward_field,
@@ -42,6 +43,7 @@ from SequentialRegistration import (
     save_fixed_label_frames,
     select_sequence_window,
 )
+from LabelSliceSupport import labelled_slice_mask, restrict_labels_to_slices
 from Utils import save_nii
 
 
@@ -123,6 +125,9 @@ def save_pointcloud_sequence_result(
         eval_labels=(1, 2, 3),
         voxel_spacing=None,
         dense_neighbors=3,
+        dense_field_mode="gaussian",
+        dense_splat_sigma=1.5,
+        dense_field_device=None,
         gaussian_correction=True,
         gaussian_sigma_scale=1.25,
         gaussian_neighbors=12,
@@ -135,7 +140,8 @@ def save_pointcloud_sequence_result(
         topology_max_edge_length=np.inf,
         topology_min_persistence=0.02,
         topology_drift_scale=0.10,
-        topology_boundary_radius=3):
+        topology_boundary_radius=3,
+        labelled_slices_only=False):
     os.makedirs(savepath, exist_ok=True)
     states = result["states"].numpy()[:, 0]
     source_points = result["source_points"].numpy()[0]
@@ -155,6 +161,19 @@ def save_pointcloud_sequence_result(
     if labels is not None and label_available is not None:
         if source_index < labels.shape[0] and label_available[source_index]:
             source_label = labels[source_index]
+    allowed_label_slices = None
+    if source_label is not None and labelled_slices_only:
+        allowed_label_slices = labelled_slice_mask(source_label)
+        np.save(os.path.join(savepath, "labelled_slice_mask.npy"), allowed_label_slices)
+        np.savetxt(
+            os.path.join(savepath, "labelled_slice_indices.txt"),
+            np.flatnonzero(allowed_label_slices),
+            fmt="%d",
+        )
+        print(
+            "Label propagation restricted to source-labelled Z slices:",
+            np.flatnonzero(allowed_label_slices).tolist(),
+        )
 
     dense_fields = []
     warped_frames = []
@@ -182,12 +201,23 @@ def save_pointcloud_sequence_result(
         pointcloud_topology_scores = topology_tracking["uncertainty_scores"]
         save_topology_tracking(savepath, topology_tracking)
     for local_index in range(1, states.shape[0]):
-        field = point_trajectory_to_dense_backward_field(
-            source_points,
-            states[local_index],
-            shape,
-            neighbors=dense_neighbors,
-        )
+        if dense_field_mode == "gaussian":
+            field = point_trajectory_to_gaussian_backward_field(
+                source_points,
+                states[local_index],
+                shape,
+                sigma=dense_splat_sigma,
+                device=dense_field_device,
+            )
+        elif dense_field_mode == "knn":
+            field = point_trajectory_to_dense_backward_field(
+                source_points,
+                states[local_index],
+                shape,
+                neighbors=dense_neighbors,
+            )
+        else:
+            raise ValueError("dense_field_mode must be 'gaussian' or 'knn'.")
         warped = warp_with_backward_field(source_frame, field, order=1).astype(np.float32)
         dense_fields.append(field)
         warped_frames.append(warped)
@@ -200,6 +230,10 @@ def save_pointcloud_sequence_result(
 
         if source_label is not None:
             propagated_label = warp_with_backward_field(source_label, field, order=0).round().astype(np.int16)
+            if allowed_label_slices is not None:
+                propagated_label = restrict_labels_to_slices(
+                    propagated_label, allowed_label_slices
+                )
             propagated.append(propagated_label)
             target_index = int(selected_indices[local_index])
             if target_index < labels.shape[0] and label_available[target_index]:
@@ -260,6 +294,12 @@ def save_pointcloud_sequence_result(
                     density,
                     topology_guard=topology_guard,
                 )
+                if allowed_label_slices is not None:
+                    final_labels = restrict_labels_to_slices(
+                        final_labels, allowed_label_slices
+                    )
+                    final_probabilities[:, :, ~allowed_label_slices, :] = 0.0
+                    final_probabilities[:, :, ~allowed_label_slices, 0] = 1.0
                 _, after_rows = derive_topology_uncertainty(
                     final_labels,
                     dilation_radius=topology_uncertainty_dilation,
@@ -267,6 +307,10 @@ def save_pointcloud_sequence_result(
                 )
                 for phase, rows in (("propagated", before_rows), ("gaussian", after_rows)):
                     for row in rows:
+                        if (
+                                allowed_label_slices is not None
+                                and not allowed_label_slices[int(row["slice"])]):
+                            continue
                         output_row = dict(row)
                         output_row.update({
                             "frame_index": target_index,
@@ -381,6 +425,45 @@ def save_pointcloud_sequence_result(
             dtype=np.float32,
         )[:len(shape)],
         loss=np.asarray(result["loss"], dtype=np.float32),
+        chamfer_loss=np.asarray(result.get("chamfer_loss", np.nan), dtype=np.float32),
+        dense_ncc_loss=np.asarray(result.get("dense_ncc_loss", np.nan), dtype=np.float32),
+        endpoint_loss=np.asarray(result.get("endpoint_loss", np.nan), dtype=np.float32),
+        cardiac_edge_ncc_loss=np.asarray(
+            result.get("cardiac_edge_ncc_loss", np.nan), dtype=np.float32
+        ),
+        cardiac_edge_class_labels=np.asarray(
+            result.get("cardiac_edge_class_labels", []), dtype=np.int16
+        ),
+        cardiac_edge_class_weights=np.asarray(
+            result.get("cardiac_edge_class_weights", []), dtype=np.float32
+        ),
+        cardiac_edge_class_losses=np.asarray(
+            result.get("cardiac_edge_class_losses", []), dtype=np.float32
+        ),
+        learning_rate=np.asarray(
+            result.get("learning_rate", np.nan), dtype=np.float32
+        ),
+        source_sample_labels=np.asarray(
+            result.get("source_sample_labels", []), dtype=np.int16
+        ),
+        class_boundary_sampling=np.asarray(
+            result.get("class_boundary_sampling", False), dtype=np.bool_
+        ),
+        class_boundary_labels=np.asarray(
+            result.get("class_boundary_labels", []), dtype=np.int16
+        ),
+        class_boundary_fraction=np.asarray(
+            result.get("class_boundary_fraction", 0.0), dtype=np.float32
+        ),
+        class_boundary_weights=np.asarray(
+            result.get("class_boundary_weights", []), dtype=np.float32
+        ),
+        dense_field_mode=np.asarray(dense_field_mode),
+        dense_splat_sigma=np.asarray(dense_splat_sigma, dtype=np.float32),
+        labelled_slice_mask=np.asarray(
+            [] if allowed_label_slices is None else allowed_label_slices,
+            dtype=np.bool_,
+        ),
     )
     return {
         "dense_fields": dense_fields,
@@ -447,6 +530,9 @@ def process_patient(config, device, patient_path):
         eval_labels=config.eval_labels,
         voxel_spacing=voxel_spacing,
         dense_neighbors=config.dense_interpolation_neighbors,
+        dense_field_mode=config.dense_field_mode,
+        dense_splat_sigma=config.dense_splat_sigma,
+        dense_field_device=device,
         gaussian_correction=config.gaussian_correction,
         gaussian_sigma_scale=config.gaussian_sigma_scale,
         gaussian_neighbors=config.gaussian_neighbors,
@@ -460,6 +546,7 @@ def process_patient(config, device, patient_path):
         topology_min_persistence=config.topology_min_persistence,
         topology_drift_scale=config.topology_drift_scale,
         topology_boundary_radius=config.topology_boundary_radius,
+        labelled_slices_only=config.labelled_slices_only,
     )
     np.savetxt(
         os.path.join(patient_savepath, "selected_frame_indices.txt"),
@@ -470,11 +557,73 @@ def process_patient(config, device, patient_path):
         save_fixed_label_frames(patient_savepath, labels, label_available, selected_indices)
     save_final_label_propagation_gif(config, patient_savepath)
     print("Best loss: %.6f" % result["loss"])
+    print(
+        "Best components: chamfer=%.6f dense_ncc=%.6f cardiac_edge_ncc=%.6f endpoint=%.6f"
+        % (
+            result.get("chamfer_loss", float("nan")),
+            result.get("dense_ncc_loss", float("nan")),
+            result.get("cardiac_edge_ncc_loss", float("nan")),
+            result.get("endpoint_loss", float("nan")),
+        )
+    )
+    if len(result.get("cardiac_edge_class_labels", [])):
+        print(
+            "Best cardiac edge NCC by class: %s"
+            % " ".join(
+                "label_%d=%.6f" % (int(label), float(class_loss))
+                for label, class_loss in zip(
+                    result["cardiac_edge_class_labels"],
+                    result["cardiac_edge_class_losses"],
+                )
+            )
+        )
+    print("Best checkpoint learning rate: %.6g" % result.get("learning_rate", float("nan")))
     print("Running time: %.2fs" % (time.time() - started))
     print("---Results saved: %s---" % patient_savepath)
 
 
 def main(config):
+    if (
+            config.lambda_dense_ncc < 0.0
+            or config.lambda_cardiac_edge_ncc < 0.0
+            or config.lambda_endpoint < 0.0):
+        raise ValueError("NCC and endpoint loss weights must be non-negative.")
+    if not config.ncc_scales or any(scale < 1 for scale in config.ncc_scales):
+        raise ValueError("--ncc_scales must contain positive integers.")
+    if config.ncc_window < 3:
+        raise ValueError("--ncc_window must be at least 3.")
+    if config.dense_splat_sigma < 0.0:
+        raise ValueError("--dense_splat_sigma must be non-negative.")
+    if config.cardiac_roi_dilation < 0 or config.cardiac_roi_soft_sigma < 0.0:
+        raise ValueError("Cardiac ROI dilation and soft sigma must be non-negative.")
+    if not 0.0 <= config.class_boundary_fraction <= 1.0:
+        raise ValueError("--class_boundary_fraction must be between 0 and 1.")
+    if len(config.class_boundary_labels) != len(config.class_boundary_weights):
+        raise ValueError("Class boundary labels and weights must have the same length.")
+    if (
+            not config.class_boundary_labels
+            or any(weight < 0.0 for weight in config.class_boundary_weights)
+            or sum(config.class_boundary_weights) <= 0.0):
+        raise ValueError("Class boundary weights must be non-negative with positive sum.")
+    if config.cardiac_edge_class_weights is not None:
+        if not config.cardiac_edge_labels:
+            raise ValueError(
+                "--cardiac_edge_class_weights requires --cardiac_edge_labels."
+            )
+        if len(config.cardiac_edge_labels) != len(config.cardiac_edge_class_weights):
+            raise ValueError("Cardiac edge labels and class weights must have the same length.")
+        if (
+                any(weight < 0.0 for weight in config.cardiac_edge_class_weights)
+                or sum(config.cardiac_edge_class_weights) <= 0.0):
+            raise ValueError(
+                "Cardiac edge class weights must be non-negative with positive sum."
+            )
+    if not 0.0 < config.lr_scheduler_factor < 1.0:
+        raise ValueError("--lr_scheduler_factor must be between 0 and 1.")
+    if config.lr_scheduler_patience < 0 or config.lr_scheduler_threshold < 0.0:
+        raise ValueError("Scheduler patience and threshold must be non-negative.")
+    if config.min_learning_rate < 0.0 or config.min_learning_rate > config.lr:
+        raise ValueError("--min_learning_rate must be between 0 and --lr.")
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
@@ -530,6 +679,21 @@ def build_parser():
         action="store_true",
         help="Force labelled source voxels into the sample. Off by default so registration remains label-free.",
     )
+    parser.add_argument(
+        "--class_boundary_sampling",
+        action="store_true",
+        help=(
+            "Reserve a source-point quota for each known ED/ES label boundary. "
+            "Uses only the source label, never the target label."
+        ),
+    )
+    parser.add_argument(
+        "--class_boundary_labels", type=int, nargs="+", default=[1, 2, 3]
+    )
+    parser.add_argument("--class_boundary_fraction", type=float, default=0.75)
+    parser.add_argument(
+        "--class_boundary_weights", type=float, nargs="+", default=[1.0, 1.0, 1.0]
+    )
     parser.add_argument("--point_hidden_channels", type=int, default=64)
     parser.add_argument("--point_coarse_channels", type=int, default=96)
     parser.add_argument("--point_coarse_points", type=int, default=256)
@@ -538,6 +702,12 @@ def build_parser():
     parser.add_argument("--point_bottleneck_ratio", type=int, default=4)
     parser.add_argument("--point_smoothing_passes", type=int, default=1)
     parser.add_argument("--dense_interpolation_neighbors", type=int, default=3)
+    parser.add_argument(
+        "--dense_field_mode",
+        choices=["gaussian", "knn"],
+        default="gaussian",
+        help="Dense inference field. Gaussian matches the differentiable NCC renderer.",
+    )
     parser.add_argument(
         "--no_gaussian_correction", action="store_false", dest="gaussian_correction"
     )
@@ -564,6 +734,23 @@ def build_parser():
     parser.add_argument("--topology_min_persistence", type=float, default=0.02)
     parser.add_argument("--topology_drift_scale", type=float, default=0.10)
     parser.add_argument("--topology_boundary_radius", type=int, default=3)
+    parser.add_argument(
+        "--labelled_slices_only",
+        "--labeled_slices_only",
+        action="store_true",
+        dest="labelled_slices_only",
+        help=(
+            "Propagate labels only on Z slices containing foreground labels "
+            "in the source ED/ES anchor; all other slices remain background."
+        ),
+    )
+    parser.add_argument(
+        "--all_label_slices",
+        action="store_false",
+        dest="labelled_slices_only",
+        help="Allow propagated labels to move into every Z slice.",
+    )
+    parser.set_defaults(labelled_slices_only=True)
 
     parser.add_argument("--steps_per_interval", type=int, default=4)
     parser.add_argument("--ode_solver", default="Euler", choices=["Euler", "RK", "ERK", "ESRK", "RK4"])
@@ -572,7 +759,62 @@ def build_parser():
     parser.add_argument("--velocity_scale", type=float, default=0.20)
     parser.add_argument("--epoches", type=int, default=300)
     parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument(
+        "--lr_scheduler", choices=["none", "plateau"], default="none"
+    )
+    parser.add_argument("--lr_scheduler_factor", type=float, default=0.5)
+    parser.add_argument("--lr_scheduler_patience", type=int, default=40)
+    parser.add_argument("--lr_scheduler_threshold", type=float, default=1e-5)
+    parser.add_argument("--min_learning_rate", type=float, default=5e-5)
     parser.add_argument("--lambda_feature", type=float, default=0.10)
+    parser.add_argument(
+        "--lambda_dense_ncc",
+        type=float,
+        default=0.0,
+        help="Weight of mean differentiable dense multi-scale NCC across all selected frames.",
+    )
+    parser.add_argument(
+        "--lambda_endpoint",
+        type=float,
+        default=0.0,
+        help="Weight of the direct final-frame Chamfer + dense NCC objective.",
+    )
+    parser.add_argument(
+        "--lambda_cardiac_edge_ncc",
+        type=float,
+        default=0.0,
+        help="Weight of edge NCC inside a dilated ROI built only from the source label.",
+    )
+    parser.add_argument(
+        "--cardiac_edge_labels",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Compute edge NCC independently inside these source-label ROIs.",
+    )
+    parser.add_argument(
+        "--cardiac_edge_class_weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Relative class weights for --cardiac_edge_labels.",
+    )
+    parser.add_argument(
+        "--ncc_scales",
+        type=int,
+        nargs="+",
+        default=[1, 2, 4],
+        help="In-plane downsampling factors used by dense local NCC.",
+    )
+    parser.add_argument("--ncc_window", type=int, default=5)
+    parser.add_argument(
+        "--dense_splat_sigma",
+        type=float,
+        default=1.5,
+        help="Gaussian sigma in voxels for differentiable point-to-grid displacement splatting.",
+    )
+    parser.add_argument("--cardiac_roi_dilation", type=int, default=8)
+    parser.add_argument("--cardiac_roi_soft_sigma", type=float, default=1.5)
     parser.add_argument("--lambda_smooth", type=float, default=0.20)
     parser.add_argument("--lambda_rigid", type=float, default=0.05)
     parser.add_argument("--lambda_acceleration", type=float, default=0.05)

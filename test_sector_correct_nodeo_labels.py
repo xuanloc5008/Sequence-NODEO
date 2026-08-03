@@ -9,12 +9,16 @@ from scipy import ndimage
 from SectorCorrectNODEOLabels import (
     LV_LABEL,
     MYO_LABEL,
+    attach_rv_to_myo,
     betti,
     constrained_shortest_path,
     correct_rv,
     correct_label_sequence,
+    gaussian_anatomy_contour_slice,
     enforce_single_myo_ring,
     integrate_sector_areas,
+    masks_touch,
+    rv_myo_contact_pixels,
     propagate_rv_between_nodeo_fields,
     redraw_slice_with_myo_priority,
     save_sector_correction_gif,
@@ -40,6 +44,43 @@ def make_ring_slice(shape=(81, 81), center=(40, 40)):
 
 
 class SectorCorrectionTests(unittest.TestCase):
+    def test_rv_is_bridged_to_myo_without_crossing_lv(self):
+        yy, xx = np.indices((64, 64))
+        myo = np.logical_and(
+            (yy - 32) ** 2 + (xx - 32) ** 2 <= 14 ** 2,
+            (yy - 32) ** 2 + (xx - 32) ** 2 >= 9 ** 2,
+        )
+        lv = (yy - 32) ** 2 + (xx - 32) ** 2 < 9 ** 2
+        rv = (yy - 32) ** 2 + (xx - 8) ** 2 <= 4 ** 2
+        self.assertFalse(masks_touch(rv, myo))
+
+        attached, changed, status = attach_rv_to_myo(rv, myo, lv_mask=lv)
+
+        self.assertTrue(changed)
+        self.assertTrue(status.startswith("attached_to_myo_contact_"))
+        self.assertTrue(masks_touch(attached, myo))
+        self.assertGreaterEqual(rv_myo_contact_pixels(attached, myo), 8)
+        self.assertFalse(np.any(np.logical_and(attached, lv)))
+
+    def test_gaussian_contours_fill_lv_from_myo_and_fill_rv_holes(self):
+        labels = make_ring_slice()
+        yy, xx = np.indices(labels.shape)
+        rv = (yy - 40) ** 2 + (xx - 10) ** 2 <= 8 ** 2
+        rv[(yy - 40) ** 2 + (xx - 10) ** 2 <= 2 ** 2] = False
+        labels[rv] = 1
+
+        corrected, _, _, _, status, sector_summary, rv_summary = (
+            gaussian_anatomy_contour_slice(labels, sigma=0.8)
+        )
+
+        self.assertEqual(status, "gaussian_contours_myo_lv_filled")
+        self.assertIsNone(sector_summary)
+        self.assertEqual(rv_summary["status"], "gaussian_contour_smoothed_and_filled")
+        self.assertTrue(np.any(corrected == LV_LABEL))
+        self.assertEqual(betti(corrected == LV_LABEL), (1, 0))
+        self.assertEqual(betti(corrected == 1), (1, 0))
+        self.assertFalse(np.any(np.logical_and(corrected == MYO_LABEL, corrected == LV_LABEL)))
+
     def test_window_interpolates_every_sector_and_preserves_area(self):
         values = np.asarray([1.0, 1.0, 10.0, 1.0, 1.0])
         actual = sliding_window_interpolate(values, window_size=3)
@@ -67,6 +108,21 @@ class SectorCorrectionTests(unittest.TestCase):
         self.assertEqual(slice_rows[0]["sector_interpolated"], 1)
         self.assertGreater(slice_rows[0]["changed_voxels"], 0)
         self.assertEqual(len(sector_rows), 36)
+
+    def test_unlabelled_source_slices_are_not_postprocessed(self):
+        volume = np.stack([make_ring_slice()] * 3, axis=-1)
+        corrected, slice_rows, sector_rows = correct_label_sequence(
+            volume[np.newaxis],
+            n_sectors=36,
+            window_size=5,
+            allowed_slices=np.asarray([False, True, False]),
+        )
+
+        self.assertFalse(np.any(corrected[:, :, :, 0]))
+        self.assertFalse(np.any(corrected[:, :, :, 2]))
+        self.assertTrue(np.any(corrected[:, :, :, 1]))
+        self.assertTrue(all(row["slice_index"] == 1 for row in slice_rows))
+        self.assertTrue(all(row["slice_index"] == 1 for row in sector_rows))
 
     def test_every_eligible_slice_in_every_frame_is_processed(self):
         label_slice = make_ring_slice()

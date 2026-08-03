@@ -31,7 +31,9 @@ def _load_nifti(path):
     return np.asarray(nib.load(path).get_fdata())
 
 
-def load_final_visualization_data(result_dir, predicted_source="auto", label_source="auto"):
+def load_final_visualization_data(
+        result_dir, predicted_source="auto", label_source="auto",
+        label_path_override=None, label_name_override=None):
     corrected_paths = _numbered_paths(result_dir, "corrected_t*.nii.gz")
     warped_paths = _numbered_paths(result_dir, "warped_t*.nii.gz")
     if predicted_source == "corrected" or (predicted_source == "auto" and corrected_paths):
@@ -54,7 +56,10 @@ def load_final_visualization_data(result_dir, predicted_source="auto", label_sou
 
     gaussian_path = os.path.join(result_dir, "gaussian_labels_sequence.nii.gz")
     propagated_path = os.path.join(result_dir, "warped_labels_sequence.nii.gz")
-    if label_source == "gaussian" or (label_source == "auto" and os.path.exists(gaussian_path)):
+    if label_path_override is not None:
+        label_path = os.path.abspath(label_path_override)
+        label_name = label_name_override or os.path.basename(label_path)
+    elif label_source == "gaussian" or (label_source == "auto" and os.path.exists(gaussian_path)):
         label_path = gaussian_path
         label_name = "gaussian"
     else:
@@ -158,7 +163,8 @@ def render_comparison_frame(
         overlay_alpha=0.45,
         contour_only=False,
         predicted_name="corrected",
-        label_name="gaussian"):
+        label_name="gaussian",
+        frame_context=None):
     low, high = intensity_limits
     target_rgb = _gray_rgb(target, low, high)
     predicted_rgb = _gray_rgb(predicted, low, high)
@@ -205,10 +211,10 @@ def render_comparison_frame(
         Patch(facecolor=np.asarray(LABEL_COLORS[3]) / 255.0, label="LV"),
     ]
     figure.legend(handles=legend, loc="lower center", ncol=3, frameon=False)
-    figure.suptitle(
-        "Time %d | original frame index %d" % (frame_number, int(original_index)),
-        fontsize=12,
-    )
+    title = "Time %d | original frame index %d" % (frame_number, int(original_index))
+    if frame_context:
+        title += " | %s" % frame_context
+    figure.suptitle(title, fontsize=12)
     figure.tight_layout(rect=(0, 0.05, 1, 0.95))
     figure.canvas.draw()
     rgba = np.asarray(figure.canvas.buffer_rgba()).copy()
@@ -221,6 +227,8 @@ def save_pointcloud_4d_visualization(
         output,
         predicted_source="auto",
         label_source="auto",
+        label_path_override=None,
+        label_name_override=None,
         slice_axis="z",
         slice_index=None,
         duration=0.35,
@@ -230,7 +238,11 @@ def save_pointcloud_4d_visualization(
     import imageio.v2 as imageio
 
     data = load_final_visualization_data(
-        result_dir, predicted_source=predicted_source, label_source=label_source
+        result_dir,
+        predicted_source=predicted_source,
+        label_source=label_source,
+        label_path_override=label_path_override,
+        label_name_override=label_name_override,
     )
     predicted = data["predicted"]
     target = data["target"]
@@ -276,11 +288,62 @@ def save_pointcloud_4d_visualization(
 
 
 def main(config):
+    if config.all_labelled_slices:
+        if config.slice_axis != "z":
+            raise ValueError("--all_labelled_slices currently requires --slice_axis z.")
+        data = load_final_visualization_data(
+            config.result_dir,
+            predicted_source=config.predicted_source,
+            label_source=config.label_source,
+            label_path_override=config.label_path,
+            label_name_override=config.label_name,
+        )
+        if config.slice_mask_path is not None:
+            slice_mask = np.asarray(
+                np.load(config.slice_mask_path), dtype=bool
+            ).reshape(-1)
+        else:
+            slice_mask = np.any(data["predicted_labels"] > 0, axis=(0, 1, 2))
+        if slice_mask.size != data["predicted_labels"].shape[-1]:
+            raise ValueError(
+                "Slice mask length %d does not match Z size %d."
+                % (slice_mask.size, data["predicted_labels"].shape[-1])
+            )
+        output_dir = config.output_dir
+        if output_dir is None:
+            output_dir = os.path.join(config.result_dir, "all_labelled_slices")
+        os.makedirs(output_dir, exist_ok=True)
+        slice_indices = np.flatnonzero(slice_mask).tolist()
+        for slice_index in slice_indices:
+            output = os.path.join(
+                output_dir, "registration_label_z%02d.gif" % slice_index
+            )
+            save_pointcloud_4d_visualization(
+                result_dir=config.result_dir,
+                output=output,
+                predicted_source=config.predicted_source,
+                label_source=config.label_source,
+                label_path_override=config.label_path,
+                label_name_override=config.label_name,
+                slice_axis="z",
+                slice_index=slice_index,
+                duration=config.duration,
+                fps=config.fps,
+                overlay_alpha=config.overlay_alpha,
+                contour_only=config.label_contours,
+            )
+            print("Saved slice z=%d: %s" % (slice_index, output))
+        print("Saved %d labelled-slice GIFs to: %s" % (len(slice_indices), output_dir))
+        return
+    if config.output is None:
+        raise ValueError("--output is required unless --all_labelled_slices is used.")
     output, frame_count, slice_index, predicted_name, label_name = save_pointcloud_4d_visualization(
         result_dir=config.result_dir,
         output=config.output,
         predicted_source=config.predicted_source,
         label_source=config.label_source,
+        label_path_override=config.label_path,
+        label_name_override=config.label_name,
         slice_axis=config.slice_axis,
         slice_index=config.slice_index,
         duration=config.duration,
@@ -299,9 +362,28 @@ def main(config):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--result_dir", required=True)
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--output", default=None)
+    parser.add_argument(
+        "--all_labelled_slices",
+        "--all_labeled_slices",
+        action="store_true",
+        dest="all_labelled_slices",
+        help="Write one 2x3 comparison GIF for every Z slice containing labels.",
+    )
+    parser.add_argument(
+        "--output_dir",
+        default=None,
+        help="Output directory used with --all_labelled_slices.",
+    )
+    parser.add_argument(
+        "--slice_mask_path",
+        default=None,
+        help="Optional labelled_slice_mask.npy used to select Z slices.",
+    )
     parser.add_argument("--predicted_source", choices=["auto", "corrected", "warped"], default="auto")
     parser.add_argument("--label_source", choices=["auto", "gaussian", "propagated"], default="auto")
+    parser.add_argument("--label_path", default=None)
+    parser.add_argument("--label_name", default=None)
     parser.add_argument("--slice_axis", choices=["x", "y", "z"], default="z")
     parser.add_argument("--slice_index", type=int, default=None)
     parser.add_argument("--duration", type=float, default=0.35)
@@ -309,4 +391,3 @@ if __name__ == "__main__":
     parser.add_argument("--overlay_alpha", type=float, default=0.45)
     parser.add_argument("--label_contours", action="store_true")
     main(parser.parse_args())
-

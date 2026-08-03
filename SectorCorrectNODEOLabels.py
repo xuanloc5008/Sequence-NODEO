@@ -30,6 +30,8 @@ import nibabel as nib
 import numpy as np
 from scipy import ndimage
 
+from LabelSliceSupport import restrict_labels_to_slices
+
 
 RV_LABEL = 1
 MYO_LABEL = 2
@@ -231,6 +233,84 @@ def constrained_shortest_path(start_mask, target_mask, allowed_mask, max_steps):
         if flat_index == -2:
             break
     return path
+
+
+def masks_touch(mask_a, mask_b):
+    """Return whether two disjoint label masks share a 4-neighbor boundary."""
+    mask_a = np.asarray(mask_a, dtype=bool)
+    mask_b = np.asarray(mask_b, dtype=bool)
+    if not np.any(mask_a) or not np.any(mask_b):
+        return False
+    return bool(np.any(np.logical_and(
+        ndimage.binary_dilation(mask_a, structure=BG4), mask_b
+    )))
+
+
+def rv_myo_contact_pixels(rv_mask, myo_mask):
+    """Count RV pixels sharing a 4-neighbor boundary with MYO."""
+    rv_mask = np.asarray(rv_mask, dtype=bool)
+    myo_mask = np.asarray(myo_mask, dtype=bool)
+    contact_zone = np.logical_and(
+        ndimage.binary_dilation(myo_mask, structure=BG4), ~myo_mask
+    )
+    return int(np.logical_and(rv_mask, contact_zone).sum())
+
+
+def attach_rv_to_myo(
+        rv_mask, myo_mask, lv_mask=None, max_gap=0,
+        min_contact_pixels=8):
+    """Connect RV to MYO and enforce a visible minimum shared boundary."""
+    rv_mask = np.asarray(rv_mask, dtype=bool)
+    myo_mask = np.asarray(myo_mask, dtype=bool)
+    lv_mask = (
+        np.zeros_like(rv_mask, dtype=bool)
+        if lv_mask is None else np.asarray(lv_mask, dtype=bool)
+    )
+    if not np.any(rv_mask) or not np.any(myo_mask):
+        return rv_mask.copy(), False, "missing_rv_or_myo"
+    min_contact_pixels = max(1, int(min_contact_pixels))
+    initial_contact = rv_myo_contact_pixels(rv_mask, myo_mask)
+    if initial_contact >= min_contact_pixels:
+        return rv_mask.copy(), False, "already_attached"
+
+    target = np.logical_and(
+        ndimage.binary_dilation(myo_mask, structure=BG4),
+        ~(myo_mask | lv_mask),
+    )
+    allowed = ~(myo_mask | lv_mask)
+    allowed = np.logical_or(allowed, rv_mask | target)
+    max_steps = int(max_gap)
+    if max_steps <= 0:
+        max_steps = int(rv_mask.shape[0] * rv_mask.shape[1])
+    attached = rv_mask.copy()
+    if initial_contact == 0:
+        bridge = constrained_shortest_path(
+            rv_mask, target, allowed_mask=allowed, max_steps=max_steps
+        )
+        if bridge is None:
+            return rv_mask.copy(), False, "attachment_path_not_found"
+        attached = np.logical_or(attached, bridge)
+
+    # Widen the contact locally along the MYO boundary. This avoids the old
+    # one-pixel bridge that passed topology checks but still looked detached.
+    while rv_myo_contact_pixels(attached, myo_mask) < min_contact_pixels:
+        contact = np.logical_and(attached, target)
+        frontier = np.logical_and(
+            ndimage.binary_dilation(contact, structure=FG8), target
+        )
+        frontier = np.logical_and(frontier, ~attached)
+        if not np.any(frontier):
+            break
+        attached = np.logical_or(attached, frontier)
+    attached = np.logical_and(attached, ~(myo_mask | lv_mask))
+    final_contact = rv_myo_contact_pixels(attached, myo_mask)
+    if final_contact < min_contact_pixels:
+        return rv_mask.copy(), False, "attachment_failed"
+    return (
+        attached,
+        bool(np.any(attached != rv_mask)),
+        "attached_to_myo_contact_%d" % final_contact,
+    )
 
 
 def connect_rv_fragments(
@@ -1134,6 +1214,86 @@ def smooth_myo_contours(
     return smoothed_myo, filled_lv
 
 
+def gaussian_smooth_filled_mask(mask, sigma, reference=None):
+    """Smooth one binary contour in signed-distance space and fill its holes."""
+    mask = np.asarray(mask, dtype=bool)
+    if not np.any(mask):
+        return np.zeros_like(mask, dtype=bool)
+    sigma = float(sigma)
+    if sigma < 0:
+        raise ValueError("Gaussian contour sigma must be non-negative.")
+    base = main_component(mask, reference=reference)
+    if sigma > 0:
+        signed_distance = (
+            ndimage.distance_transform_edt(base)
+            - ndimage.distance_transform_edt(~base)
+        )
+        base = ndimage.gaussian_filter(
+            signed_distance, sigma=sigma, mode="nearest"
+        ) >= 0.0
+        base = main_component(base, reference=mask)
+    return ndimage.binary_fill_holes(base, structure=BG4).astype(bool)
+
+
+def gaussian_anatomy_contour_slice(label_slice, sigma=0.8):
+    """Smooth MYO/RV contours; derive LV solely from the MYO inner cavity."""
+    label_slice = np.asarray(label_slice, dtype=np.int16)
+    before = topology_metrics(label_slice)
+    original_myo = label_slice == MYO_LABEL
+    original_rv = label_slice == RV_LABEL
+
+    myo_corr = np.zeros_like(original_myo, dtype=bool)
+    filled_lv = np.zeros_like(original_myo, dtype=bool)
+    status = "missing_myo"
+    if np.any(original_myo):
+        center = centroid(original_myo)
+        outer_seed = ndimage.binary_fill_holes(
+            main_component(original_myo), structure=BG4
+        )
+        outer = gaussian_smooth_filled_mask(
+            outer_seed, sigma=sigma, reference=outer_seed
+        )
+        cavity_seed = central_cavity_mask(original_myo, center)
+        if np.any(cavity_seed):
+            filled_lv = gaussian_smooth_filled_mask(
+                cavity_seed, sigma=sigma, reference=cavity_seed
+            )
+            filled_lv = np.logical_and(filled_lv, outer)
+        myo_corr = np.logical_and(outer, ~filled_lv)
+        status = "gaussian_contours_myo_lv_filled"
+
+    protected = np.logical_or(myo_corr, filled_lv)
+    rv_corr = gaussian_smooth_filled_mask(
+        original_rv, sigma=sigma, reference=original_rv
+    )
+    rv_corr = np.logical_and(rv_corr, ~protected)
+    corrected = redraw_slice_with_myo_priority(
+        label_slice, rv_corr, myo_corr, filled_lv
+    )
+    after = topology_metrics(corrected)
+    target_count = int(original_rv.sum())
+    rv_summary = {
+        "corrected": bool(np.any(original_rv)),
+        "status": "gaussian_contour_smoothed_and_filled",
+        "target_count": target_count,
+        "iou": mask_iou(rv_corr, original_rv),
+        "centroid_shift": (
+            mask_centroid_shift(rv_corr, original_rv)
+            if np.any(rv_corr) and np.any(original_rv) else 0.0
+        ),
+        "area_error_ratio": (
+            abs(int(rv_corr.sum()) - target_count) / float(target_count)
+            if target_count > 0 else 0.0
+        ),
+        "temporal_iou": 0.0,
+        "temporal_reference_available": 0,
+        "temporal_reference_shift": 0.0,
+        "temporal_reference_scale": 1.0,
+        "temporal_reference_method": "disabled_gaussian_contours",
+    }
+    return corrected, before, after, True, status, None, rv_summary
+
+
 def reconstruct_myo_from_sector_areas(
         shape,
         original_myo,
@@ -1392,7 +1552,13 @@ def correct_label_sequence(
         rv_temporal_max_area_change=0.15,
         rv_temporal_max_scale_step=0.15,
         rv_deformation_fields=None,
-        pixel_spacing=(1.0, 1.0)):
+        pixel_spacing=(1.0, 1.0),
+        allowed_slices=None,
+        postprocess_mode="sector",
+        anatomy_gaussian_sigma=0.8,
+        enforce_rv_myo_attachment=True,
+        rv_myo_max_gap=0,
+        rv_myo_min_contact_pixels=8):
     """Apply the workflow to [T,X,Y,Z] or [X,Y,Z] labels."""
     n_sectors, window_size = validate_sector_config(n_sectors, window_size)
     if contour_window is None:
@@ -1410,6 +1576,16 @@ def correct_label_sequence(
         raise ValueError("rv_small_area_threshold must be at least 1")
     if float(rv_sdf_sigma) < 0:
         raise ValueError("rv_sdf_sigma must be non-negative")
+    if postprocess_mode not in ("sector", "gaussian_contours"):
+        raise ValueError(
+            "postprocess_mode must be 'sector' or 'gaussian_contours'."
+        )
+    if float(anatomy_gaussian_sigma) < 0:
+        raise ValueError("anatomy_gaussian_sigma must be non-negative")
+    if int(rv_myo_max_gap) < 0:
+        raise ValueError("rv_myo_max_gap must be non-negative")
+    if int(rv_myo_min_contact_pixels) < 1:
+        raise ValueError("rv_myo_min_contact_pixels must be at least 1")
     if not 0.0 <= float(rv_temporal_weight) <= 1.0:
         raise ValueError("rv_temporal_weight must be in [0, 1]")
     if not 0.0 <= float(rv_temporal_max_area_change) < 1.0:
@@ -1430,6 +1606,15 @@ def correct_label_sequence(
         raise ValueError("pixel_spacing must contain two positive values")
     pixel_area = float(pixel_spacing[0] * pixel_spacing[1])
     corrected = sequence.copy()
+    if allowed_slices is not None:
+        allowed_slices = np.asarray(allowed_slices, dtype=bool).reshape(-1)
+        if allowed_slices.size != sequence.shape[3]:
+            raise ValueError(
+                "allowed_slices has length %d, expected %d."
+                % (allowed_slices.size, sequence.shape[3])
+            )
+        sequence = restrict_labels_to_slices(sequence, allowed_slices)
+        corrected = sequence.copy()
     if rv_deformation_fields is not None:
         rv_deformation_fields = list(rv_deformation_fields)
         if len(rv_deformation_fields) != sequence.shape[0]:
@@ -1449,46 +1634,93 @@ def correct_label_sequence(
                 current_field=rv_deformation_fields[time_index],
             )
         for slice_index in range(sequence.shape[3]):
+            if allowed_slices is not None and not allowed_slices[slice_index]:
+                corrected[time_index, :, :, slice_index] = 0
+                continue
             before_slice = sequence[time_index, :, :, slice_index]
-            (
-                after_slice,
-                before_metrics,
-                after_metrics,
-                did_correct,
-                status,
-                sector_summary,
-                rv_summary,
-            ) = correct_slice(
-                before_slice,
-                n_sectors=n_sectors,
-                window_size=window_size,
-                contour_window=contour_window,
-                pixel_spacing=pixel_spacing,
-                previous_corrected_slice=(
-                    corrected[time_index - 1, :, :, slice_index]
-                    if time_index > 0
-                    else None
-                ),
-                propagated_rv_reference=(
-                    propagated_rv_frame[:, :, slice_index]
-                    if propagated_rv_frame is not None
-                    else None
-                ),
-                rv_neighbor_reference=neighboring_rv_reference(
-                    sequence,
-                    time_index,
-                    slice_index,
-                ),
-                rv_temporal_weight=rv_temporal_weight,
-                rv_temporal_max_area_change=rv_temporal_max_area_change,
-                rv_temporal_max_scale_step=rv_temporal_max_scale_step,
-                rv_closing_radius=rv_closing_radius,
-                rv_max_connection_distance=rv_max_connection_distance,
-                rv_corridor_radius=rv_corridor_radius,
-                rv_min_fragment_area=rv_min_fragment_area,
-                rv_small_area_threshold=rv_small_area_threshold,
-                rv_sdf_sigma=rv_sdf_sigma,
-            )
+            if postprocess_mode == "gaussian_contours":
+                (
+                    after_slice, before_metrics, after_metrics, did_correct,
+                    status, sector_summary, rv_summary,
+                ) = gaussian_anatomy_contour_slice(
+                    before_slice, sigma=anatomy_gaussian_sigma
+                )
+            else:
+                (
+                    after_slice,
+                    before_metrics,
+                    after_metrics,
+                    did_correct,
+                    status,
+                    sector_summary,
+                    rv_summary,
+                ) = correct_slice(
+                    before_slice,
+                    n_sectors=n_sectors,
+                    window_size=window_size,
+                    contour_window=contour_window,
+                    pixel_spacing=pixel_spacing,
+                    previous_corrected_slice=(
+                        corrected[time_index - 1, :, :, slice_index]
+                        if time_index > 0
+                        else None
+                    ),
+                    propagated_rv_reference=(
+                        propagated_rv_frame[:, :, slice_index]
+                        if propagated_rv_frame is not None
+                        else None
+                    ),
+                    rv_neighbor_reference=neighboring_rv_reference(
+                        sequence,
+                        time_index,
+                        slice_index,
+                    ),
+                    rv_temporal_weight=rv_temporal_weight,
+                    rv_temporal_max_area_change=rv_temporal_max_area_change,
+                    rv_temporal_max_scale_step=rv_temporal_max_scale_step,
+                    rv_closing_radius=rv_closing_radius,
+                    rv_max_connection_distance=rv_max_connection_distance,
+                    rv_corridor_radius=rv_corridor_radius,
+                    rv_min_fragment_area=rv_min_fragment_area,
+                    rv_small_area_threshold=rv_small_area_threshold,
+                    rv_sdf_sigma=rv_sdf_sigma,
+                )
+            if enforce_rv_myo_attachment:
+                attached_rv, attachment_changed, attachment_status = attach_rv_to_myo(
+                    after_slice == RV_LABEL,
+                    after_slice == MYO_LABEL,
+                    lv_mask=after_slice == LV_LABEL,
+                    max_gap=rv_myo_max_gap,
+                    min_contact_pixels=rv_myo_min_contact_pixels,
+                )
+                after_slice = redraw_slice_with_myo_priority(
+                    after_slice,
+                    attached_rv,
+                    after_slice == MYO_LABEL,
+                    after_slice == LV_LABEL,
+                )
+                after_metrics = topology_metrics(after_slice)
+                rv_summary["corrected"] = bool(
+                    rv_summary["corrected"] or attachment_changed
+                )
+                rv_summary["rv_myo_attachment_status"] = attachment_status
+                rv_summary["rv_myo_contact_pixels"] = rv_myo_contact_pixels(
+                    after_slice == RV_LABEL, after_slice == MYO_LABEL
+                )
+                rv_summary["rv_myo_attached"] = int(
+                    rv_summary["rv_myo_contact_pixels"]
+                    >= int(rv_myo_min_contact_pixels)
+                    or not np.any(after_slice == RV_LABEL)
+                    or not np.any(after_slice == MYO_LABEL)
+                )
+            else:
+                rv_summary["rv_myo_attachment_status"] = "disabled"
+                rv_summary["rv_myo_contact_pixels"] = rv_myo_contact_pixels(
+                    after_slice == RV_LABEL, after_slice == MYO_LABEL
+                )
+                rv_summary["rv_myo_attached"] = int(
+                    rv_summary["rv_myo_contact_pixels"] > 0
+                )
             corrected[time_index, :, :, slice_index] = after_slice
             slice_rows.append({
                 "time_index": int(time_index),
@@ -1507,6 +1739,13 @@ def correct_label_sequence(
                 ),
                 "rv_corrected": int(rv_summary["corrected"]),
                 "rv_status": rv_summary["status"],
+                "rv_myo_attached": int(rv_summary["rv_myo_attached"]),
+                "rv_myo_attachment_status": rv_summary[
+                    "rv_myo_attachment_status"
+                ],
+                "rv_myo_contact_pixels": int(
+                    rv_summary["rv_myo_contact_pixels"]
+                ),
                 "rv_area_target": float(
                     rv_summary["target_count"] * pixel_area
                 ),
@@ -1581,6 +1820,9 @@ SLICE_METRIC_FIELDS = [
     "rv_topology_error_after",
     "rv_corrected",
     "rv_status",
+    "rv_myo_attached",
+    "rv_myo_attachment_status",
+    "rv_myo_contact_pixels",
     "rv_area_target",
     "rv_iou_to_clipped_raw",
     "rv_centroid_shift",
@@ -1878,8 +2120,24 @@ def run_file(config):
     else:
         pixel_spacing = tuple(config.pixel_spacing)
 
+    allowed_slices = None
+    if config.labelled_slice_mask is not None:
+        allowed_slices = np.asarray(
+            np.load(config.labelled_slice_mask), dtype=bool
+        ).reshape(-1)
+        expected_z = labels.shape[-1]
+        if allowed_slices.size != expected_z:
+            raise ValueError(
+                "Labelled-slice mask %s has length %d, expected %d."
+                % (config.labelled_slice_mask, allowed_slices.size, expected_z)
+            )
+        print(
+            "Sector/RV correction restricted to source-labelled Z slices:",
+            np.flatnonzero(allowed_slices).tolist(),
+        )
+
     rv_deformation_fields = None
-    if not input_was_3d:
+    if not input_was_3d and config.postprocess_mode == "sector":
         deformation_dir = config.rv_deformation_dir
         if deformation_dir is None:
             candidate_dir = os.path.dirname(os.path.abspath(config.input))
@@ -1911,6 +2169,12 @@ def run_file(config):
         rv_temporal_max_scale_step=config.rv_temporal_max_scale_step,
         rv_deformation_fields=rv_deformation_fields,
         pixel_spacing=pixel_spacing,
+        allowed_slices=allowed_slices,
+        postprocess_mode=config.postprocess_mode,
+        anatomy_gaussian_sigma=config.anatomy_gaussian_sigma,
+        enforce_rv_myo_attachment=config.enforce_rv_myo_attachment,
+        rv_myo_max_gap=config.rv_myo_max_gap,
+        rv_myo_min_contact_pixels=config.rv_myo_min_contact_pixels,
     )
 
     os.makedirs(config.output_dir, exist_ok=True)
@@ -1964,7 +2228,14 @@ def run_file(config):
                 else os.path.join(config.output_dir, "all_slices")
             )
             os.makedirs(gif_output_dir, exist_ok=True)
-            slice_indices = range(labels.shape[-1])
+            slice_indices = (
+                np.flatnonzero(allowed_slices).tolist()
+                if allowed_slices is not None
+                else [
+                    index for index in range(labels.shape[-1])
+                    if np.any(labels[:, :, :, index] > 0)
+                ]
+            )
             for slice_index in slice_indices:
                 gif_path = os.path.join(
                     gif_output_dir,
@@ -2066,6 +2337,58 @@ def build_argument_parser():
     )
     parser.add_argument("--input", type=str, required=True)
     parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument(
+        "--postprocess_mode",
+        choices=["sector", "gaussian_contours"],
+        default="sector",
+        help=(
+            "'sector' uses sector-area reconstruction and temporal RV repair; "
+            "'gaussian_contours' only smooths MYO/RV contours, fills LV from "
+            "the MYO cavity, and fills RV holes."
+        ),
+    )
+    parser.add_argument(
+        "--anatomy_gaussian_sigma",
+        type=float,
+        default=0.8,
+        help="Signed-distance Gaussian sigma in pixels for MYO and RV contours.",
+    )
+    parser.add_argument(
+        "--no_rv_myo_attachment",
+        action="store_false",
+        dest="enforce_rv_myo_attachment",
+        help="Disable the final RV-to-MYO attachment constraint.",
+    )
+    parser.set_defaults(enforce_rv_myo_attachment=True)
+    parser.add_argument(
+        "--rv_myo_max_gap",
+        type=int,
+        default=0,
+        help=(
+            "Maximum pixel gap bridged from RV to MYO; 0 means unlimited and "
+            "therefore enforces attachment whenever both labels exist."
+        ),
+    )
+    parser.add_argument(
+        "--rv_myo_min_contact_pixels",
+        type=int,
+        default=8,
+        help=(
+            "Minimum number of RV pixels sharing a 4-neighbor boundary with "
+            "MYO after correction."
+        ),
+    )
+    parser.add_argument(
+        "--labelled_slice_mask",
+        "--labeled_slice_mask",
+        type=str,
+        default=None,
+        dest="labelled_slice_mask",
+        help=(
+            "Optional .npy Boolean Z-slice mask. Disallowed slices remain "
+            "background and are skipped by contour/RV/MYO correction."
+        ),
+    )
     parser.add_argument(
         "--output_name",
         type=str,

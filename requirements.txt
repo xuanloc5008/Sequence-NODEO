@@ -4,5 +4,7 @@ nibabel
 torch
 monai
 imageio
+imageio-ffmpeg
 matplotlib
 gudhi>=3.11
+scikit-learn>=1.3

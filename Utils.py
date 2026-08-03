@@ -62,6 +62,7 @@ def save_nii(img, savename):
     new_img = nib.nifti1.Nifti1Image(img, affine, header=None)
     nib.save(new_img, savename)
 
+
 def generate_grid3D_tensor(shape):
     x_grid = torch.linspace(-1., 1., shape[0])
     y_grid = torch.linspace(-1., 1., shape[1])

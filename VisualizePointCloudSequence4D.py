@@ -309,6 +309,8 @@ def save_propagated_pointcloud_animation(
         output,
         predicted_source="auto",
         label_source="auto",
+        label_path_override=None,
+        label_name_override=None,
         num_points=0,
         sampling="dense",
         duration=0.35,
@@ -324,7 +326,11 @@ def save_propagated_pointcloud_animation(
     from VisualizePointCloud4D import load_final_visualization_data
 
     data = load_final_visualization_data(
-        result_dir, predicted_source=predicted_source, label_source=label_source
+        result_dir,
+        predicted_source=predicted_source,
+        label_source=label_source,
+        label_path_override=label_path_override,
+        label_name_override=label_name_override,
     )
     sequence = data["predicted"]
     labels = data["predicted_labels"]
