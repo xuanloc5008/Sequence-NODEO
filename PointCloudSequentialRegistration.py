@@ -428,6 +428,9 @@ def save_pointcloud_sequence_result(
         chamfer_loss=np.asarray(result.get("chamfer_loss", np.nan), dtype=np.float32),
         dense_ncc_loss=np.asarray(result.get("dense_ncc_loss", np.nan), dtype=np.float32),
         endpoint_loss=np.asarray(result.get("endpoint_loss", np.nan), dtype=np.float32),
+        cycle_closure_loss=np.asarray(
+            result.get("cycle_closure_loss", np.nan), dtype=np.float32
+        ),
         cardiac_edge_ncc_loss=np.asarray(
             result.get("cardiac_edge_ncc_loss", np.nan), dtype=np.float32
         ),
@@ -558,12 +561,14 @@ def process_patient(config, device, patient_path):
     save_final_label_propagation_gif(config, patient_savepath)
     print("Best loss: %.6f" % result["loss"])
     print(
-        "Best components: chamfer=%.6f dense_ncc=%.6f cardiac_edge_ncc=%.6f endpoint=%.6f"
+        "Best components: chamfer=%.6f dense_ncc=%.6f cardiac_edge_ncc=%.6f "
+        "endpoint=%.6f cycle_closure=%.6f"
         % (
             result.get("chamfer_loss", float("nan")),
             result.get("dense_ncc_loss", float("nan")),
             result.get("cardiac_edge_ncc_loss", float("nan")),
             result.get("endpoint_loss", float("nan")),
+            result.get("cycle_closure_loss", float("nan")),
         )
     )
     if len(result.get("cardiac_edge_class_labels", [])):
@@ -586,8 +591,9 @@ def main(config):
     if (
             config.lambda_dense_ncc < 0.0
             or config.lambda_cardiac_edge_ncc < 0.0
-            or config.lambda_endpoint < 0.0):
-        raise ValueError("NCC and endpoint loss weights must be non-negative.")
+            or config.lambda_endpoint < 0.0
+            or config.lambda_cycle_closure < 0.0):
+        raise ValueError("NCC, endpoint, and cycle loss weights must be non-negative.")
     if not config.ncc_scales or any(scale < 1 for scale in config.ncc_scales):
         raise ValueError("--ncc_scales must contain positive integers.")
     if config.ncc_window < 3:
@@ -659,6 +665,14 @@ def build_parser():
     parser.add_argument("--target_frame_index", type=int, default=None)
     parser.add_argument("--sequence_to_target", action="store_true")
     parser.add_argument("--wrap_to_target", action="store_true")
+    parser.add_argument(
+        "--close_cycle",
+        action="store_true",
+        help=(
+            "Append the source ED frame as the final observation. This creates "
+            "an explicit ED-to-ES-to-ED trajectory for cycle closure."
+        ),
+    )
     parser.add_argument("--target_after_source", action="store_true", default=True)
     parser.add_argument("--all_target_frames", action="store_false", dest="target_after_source")
     parser.add_argument("--max_target_frames", type=int, default=None)
@@ -778,6 +792,12 @@ def build_parser():
         type=float,
         default=0.0,
         help="Weight of the direct final-frame Chamfer + dense NCC objective.",
+    )
+    parser.add_argument(
+        "--lambda_cycle_closure",
+        type=float,
+        default=0.0,
+        help="Weight of mean squared final-to-source material-point closure.",
     )
     parser.add_argument(
         "--lambda_cardiac_edge_ncc",

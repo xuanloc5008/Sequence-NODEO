@@ -50,6 +50,9 @@ INSTALL_DEPS="${INSTALL_DEPS:-0}"
 SKIP_PREVIEWS="${SKIP_PREVIEWS:-0}"
 REGISTRATION_MODE="${REGISTRATION_MODE:-bidirectional}"
 LABELLED_SLICES_ONLY="${LABELLED_SLICES_ONLY:-1}"
+RUN_MECHANICS="${RUN_MECHANICS:-1}"
+LAMBDA_CYCLE_CLOSURE="${LAMBDA_CYCLE_CLOSURE:-0.50}"
+MECHANICS_LABEL_PATH="${MECHANICS_LABEL_PATH:-}"
 
 read -r -a CARDIAC_EDGE_LABEL_ARGS <<< "$CARDIAC_EDGE_LABELS"
 read -r -a CARDIAC_EDGE_WEIGHT_ARGS <<< "$CARDIAC_EDGE_CLASS_WEIGHTS"
@@ -103,6 +106,7 @@ echo "Boundary samp: $CLASS_BOUNDARY_SAMPLING (fraction $CLASS_BOUNDARY_FRACTION
 echo "LR scheduler:  $LR_SCHEDULER (factor $LR_SCHEDULER_FACTOR; patience $LR_SCHEDULER_PATIENCE; min $MIN_LEARNING_RATE)"
 echo "Gaussian post: $ENABLE_GAUSSIAN"
 echo "Label slices:  source-labelled only=$LABELLED_SLICES_ONLY"
+echo "4D mechanics:  $RUN_MECHANICS (cycle closure weight $LAMBDA_CYCLE_CLOSURE)"
 
 if [[ "$INSTALL_DEPS" == "1" ]]; then
   echo "=== Installing Python dependencies ==="
@@ -361,15 +365,37 @@ elif [[ "$REGISTRATION_MODE" == "full_cycle" ]]; then
       --sequence_to_target
     )
   fi
-  echo "=== Running legacy single-trajectory full-cycle PointODE ==="
+  echo "=== Running one material trajectory ED -> ES -> ED ==="
   "$PYTHON_BIN" PointCloudSequentialRegistration.py \
     "${COMMON_REGISTRATION_ARGS[@]}" \
     --savepath "$RESULT_DIR" \
+    --close_cycle \
+    --lambda_cycle_closure "$LAMBDA_CYCLE_CLOSURE" \
     "${SEQUENCE_ARGS[@]}" \
     2>&1 | tee "$REGISTRATION_LOG"
 else
   echo "ERROR: REGISTRATION_MODE must be bidirectional or full_cycle, got $REGISTRATION_MODE" >&2
   exit 1
+fi
+
+if [[ "$REGISTRATION_MODE" == "full_cycle" && "$RUN_MECHANICS" == "1" ]]; then
+  echo "=== Computing full-cycle RV mechanics and MYO strain ==="
+  MECHANICS_ARGS=(
+    --sequence_npz "$SEQUENCE_NPZ"
+    --result_dir "$PATIENT_RESULT_DIR"
+    --output_dir "$PATIENT_RESULT_DIR/mechanics"
+    --material_neighbors 8
+    --myo_neighbors 32
+    --rv_neighbors 24
+    --regularization 0.001
+    --label_distance_sigma_mm 2.5
+    --material_support_sigma_mm 5.0
+  )
+  if [[ -n "$MECHANICS_LABEL_PATH" ]]; then
+    MECHANICS_ARGS+=(--label_path "$MECHANICS_LABEL_PATH")
+  fi
+  "$PYTHON_BIN" Cardiac4DMechanics.py "${MECHANICS_ARGS[@]}" \
+    2>&1 | tee "$RUN_DIR/${PATIENT_ID}_mechanics.log"
 fi
 
 echo "=== Final outputs ==="
@@ -383,6 +409,9 @@ fi
 echo "=== Completed ==="
 echo "Registration log: $REGISTRATION_LOG"
 echo "Results:          $PATIENT_RESULT_DIR"
+if [[ -f "$PATIENT_RESULT_DIR/mechanics/time_to_peak.csv" ]]; then
+  echo "4D mechanics:     $PATIENT_RESULT_DIR/mechanics"
+fi
 if [[ -f "$PATIENT_RESULT_DIR/final_labels_sequence.nii.gz" ]]; then
   echo "Final labels:     $PATIENT_RESULT_DIR/final_labels_sequence.nii.gz"
 fi

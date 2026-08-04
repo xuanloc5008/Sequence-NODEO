@@ -615,6 +615,13 @@ def combine_similarity_losses(
     return combined, chamfer, dense_ncc, endpoint
 
 
+def particle_cycle_closure_loss(states):
+    """Mean squared ED material-point mismatch at the end of a cycle."""
+    if states.size(0) < 2:
+        return torch.zeros((), dtype=states.dtype, device=states.device)
+    return torch.mean((states[-1] - states[0]) ** 2)
+
+
 def build_learning_rate_scheduler(optimizer, config):
     """Build the optional registration learning-rate scheduler."""
     name = str(getattr(config, "lr_scheduler", "none")).lower()
@@ -661,6 +668,7 @@ def sequence_pointcloud_registration(config, device, sequence, source_labels=Non
     lambda_dense_ncc = float(getattr(config, "lambda_dense_ncc", 0.0))
     lambda_endpoint = float(getattr(config, "lambda_endpoint", 0.0))
     lambda_cardiac_edge_ncc = float(getattr(config, "lambda_cardiac_edge_ncc", 0.0))
+    lambda_cycle_closure = float(getattr(config, "lambda_cycle_closure", 0.0))
     use_cardiac_edge_ncc = lambda_cardiac_edge_ncc > 0.0 and source_labels is not None
     configured_edge_labels = getattr(config, "cardiac_edge_labels", None)
     class_balanced_edge_ncc = (
@@ -873,7 +881,12 @@ def sequence_pointcloud_registration(config, device, sequence, source_labels=Non
         rigidity = config.lambda_rigid * graph_rigidity(states, source_points, model.full_knn)
         acceleration = config.lambda_acceleration * temporal_acceleration(states, frame_times)
         velocity_magnitude = config.lambda_v * torch.mean(velocities ** 2)
-        loss = similarity + smooth + rigidity + acceleration + velocity_magnitude
+        cycle_closure_raw = particle_cycle_closure_loss(states)
+        cycle_closure = lambda_cycle_closure * cycle_closure_raw
+        loss = (
+            similarity + smooth + rigidity + acceleration + velocity_magnitude
+            + cycle_closure
+        )
 
         if not torch.isfinite(loss):
             if best is not None:
@@ -902,7 +915,8 @@ def sequence_pointcloud_registration(config, device, sequence, source_labels=Non
             print(
                 "Iteration: %d loss: %.5e chamfer: %.5e dense_ncc: %.5e "
                 "cardiac_edge_ncc: %.5e endpoint: %.5e "
-                "smooth: %.5e rigid: %.5e accel: %.5e disp_mean: %.5e lr: %.3e"
+                "cycle: %.5e smooth: %.5e rigid: %.5e accel: %.5e "
+                "disp_mean: %.5e lr: %.3e"
                 % (
                     epoch + 1,
                     current,
@@ -910,6 +924,7 @@ def sequence_pointcloud_registration(config, device, sequence, source_labels=Non
                     float(dense_ncc.item()),
                     float(cardiac_edge_ncc.item()),
                     float(endpoint.item()),
+                    float(cycle_closure_raw.item()),
                     float(smooth.item()),
                     float(rigidity.item()),
                     float(acceleration.item()),
@@ -952,6 +967,7 @@ def sequence_pointcloud_registration(config, device, sequence, source_labels=Non
                     dtype=np.float32,
                 ),
                 "endpoint_loss": float(endpoint.item()),
+                "cycle_closure_loss": float(cycle_closure_raw.item()),
                 "learning_rate": learning_rate,
                 "source_sample_labels": (
                     np.asarray(clouds[0]["labels"], dtype=np.int16)

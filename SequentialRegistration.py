@@ -560,6 +560,18 @@ def select_sequence_window(sequence, metadata, config):
     if config.max_target_frames is not None:
         selected_indices = selected_indices[:config.max_target_frames + 1]
 
+    # A cardiac cycle is periodic, but the raw cine normally contains the ED
+    # frame only once.  Appending the source index creates an explicit ED
+    # observation at the end of the trajectory, so endpoint/cycle losses and
+    # recovery metrics are evaluated against the true ED image instead of the
+    # last pre-ED cine frame.
+    if getattr(config, "close_cycle", False):
+        if selected_indices[-1] != source_idx:
+            selected_indices = np.concatenate([
+                selected_indices,
+                np.asarray([source_idx], dtype=np.int32),
+            ])
+
     if selected_indices.size < 2:
         raise ValueError("Need at least one target frame after source frame %d" % source_idx)
 

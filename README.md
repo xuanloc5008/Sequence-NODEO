@@ -1,5 +1,43 @@
 ## NODEO-DIR
 [CVPR 2022] NODEO: A Neural Ordinary Differential Equation Based Optimization Framework for Deformable Image Registration
+
+## Full-cycle RV mechanics and MYO strain
+
+`run_full_cycle_mechanics.sh` runs one shared material trajectory through
+`ED -> ES -> ED`, propagates the ED anatomy, and derives RV regional surface
+mechanics plus MYO Green-Lagrange strain. It accepts either a patient directory
+or the raw `*_4d.nii.gz` file:
+
+```bash
+DEVICE=cuda:0 NUM_POINTS=12288 EPOCHES=1200 \
+./run_full_cycle_mechanics.sh \
+  --input /workspace/ACDC/database/testing/patient105 \
+  --run-dir /workspace/NODEO_runs/patient105/full_cycle \
+  --stage all
+```
+
+Stages can be run separately with `--stage preprocess`, `register`, or
+`mechanics`. To compute mechanics with a topology-corrected label trajectory,
+reuse the registration and pass `--label-path /path/final_labels_sequence.nii.gz`
+to the mechanics stage.
+
+The mechanics output directory contains:
+
+- `rv_regional_mechanics.csv`: fixed-ED RV region displacement and surface strain.
+- `myo_sector_strain.csv`: radial, circumferential, and longitudinal MYO strain.
+- `time_to_peak.csv`: interpolated peak value and time-to-peak for every region.
+- `cycle_recovery_metrics.csv`: point, strain, label, and volume recovery at ED.
+- `mechanics_qc.csv`: propagated-label topology, anatomy confidence, and Jacobian QC.
+- `material_mechanics_4d.npz` and `mechanics_curves.png`: pointwise data and plots.
+
+All ED MYO voxels and ED RV boundary voxels are used as material queries. Their
+forward trajectories are interpolated from PointODE particles. Region IDs are
+assigned once at ED and remain fixed. Propagated labels only provide anatomy
+confidence, topology QC, and cycle recovery; they do not redefine material
+correspondence or strain. Because ACDC contains an RV cavity mask but no RV
+myocardial mask, the RV result is reported as endocardial/surface mechanics.
+`inflow_proxy` and `outflow_proxy` are geometry-based proxies rather than the
+anatomical landmark divisions used by cine DENSE.
 ## Unified ED-to-ES workflow
 
 `run_pointode_pipeline.sh` is the authoritative entrypoint for preprocessing,
