@@ -24,7 +24,7 @@ Options:
   --label-path FILE    Corrected propagated labels used for anatomy/QC
 
 Production parameters remain overridable through environment variables, e.g.
-DEVICE=cuda:0 NUM_POINTS=12288 EPOCHES=1200 LAMBDA_CYCLE_CLOSURE=0.5.
+DEVICE=cuda:0 NUM_POINTS=12288 EPOCHES=1200 LAMBDA_CYCLE_CLOSURE=0.1.
 EOF
 }
 
