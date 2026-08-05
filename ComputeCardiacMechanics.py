@@ -62,18 +62,27 @@ from TimeToPeakExtractor import extract_time_to_peak, save_time_to_peak
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _load_labels_4d(path: str) -> np.ndarray:
-    """Load a 4-D NIfTI label sequence → (T, X, Y, Z) int16."""
+    """Load a 4-D NIfTI label sequence."""
     data = nib.load(path).get_fdata().astype(np.int16)
     if data.ndim == 4:
-        return data  # already (X, Y, Z, T)
+        return data
     raise ValueError("Expected 4-D NIfTI, got shape %s in %s" % (data.shape, path))
 
 
-def _reorder_to_TXYZ(labels: np.ndarray) -> np.ndarray:
-    """NIfTI convention is (X,Y,Z,T); reorder to (T,X,Y,Z) for internal use."""
-    if labels.ndim == 4:
-        return np.moveaxis(labels, -1, 0)
-    return labels
+def _ensure_TXYZ(labels: np.ndarray, expected_spatial_shape: tuple[int, ...] | None = None) -> np.ndarray:
+    """Ensure 4-D labels array is in (T, X, Y, Z) layout."""
+    if labels.ndim != 4:
+        raise ValueError("Expected 4-D array, got shape %s" % (labels.shape,))
+    if expected_spatial_shape is not None:
+        expected_spatial_shape = tuple(expected_spatial_shape)
+        if labels.shape[1:] == expected_spatial_shape:
+            return labels  # Already (T, X, Y, Z)
+        if labels.shape[:3] == expected_spatial_shape:
+            return np.moveaxis(labels, -1, 0)  # Convert (X, Y, Z, T) -> (T, X, Y, Z)
+    # Heuristic fallback: if dim 0 is smallest, assume already (T, X, Y, Z)
+    if labels.shape[0] < labels.shape[1] and labels.shape[0] < labels.shape[2]:
+        return labels
+    return np.moveaxis(labels, -1, 0)
 
 
 def _frame_times_ms(sequence_npz_path: str, frame_indices: np.ndarray) -> np.ndarray | None:
@@ -122,28 +131,29 @@ def run_patient(
     t0 = time.time()
     os.makedirs(output_dir, exist_ok=True)
 
-    # ── 1. Labels ────────────────────────────────────────────────────────────
-    labels_path = os.path.join(merge_dir, "final_labels_sequence.nii.gz")
-    if not os.path.exists(labels_path):
-        # Fallback to raw merged labels
-        labels_path = os.path.join(merge_dir, "merged_labels_sequence.nii.gz")
-    print("[1/9] Loading labels: %s" % labels_path)
-    labels_nifti = _load_labels_4d(labels_path)
-    labels_4d = _reorder_to_TXYZ(labels_nifti)   # (T, X, Y, Z)
-    T, X, Y, Z = labels_4d.shape
-    spatial_shape = (X, Y, Z)
-    print("      Labels shape: %s (T=%d)" % (labels_4d.shape, T))
-
-    # ── 2. Trajectory ────────────────────────────────────────────────────────
+    # ── 1. Trajectory ────────────────────────────────────────────────────────
     traj_path = os.path.join(trajectory_dir, "pointcloud_trajectory.npz")
-    print("[2/9] Loading trajectory: %s" % traj_path)
+    print("[1/9] Loading trajectory: %s" % traj_path)
     traj = load_trajectory(traj_path)
     states = traj["states"]                           # (T_traj, N, 3)
     source_labels = traj["source_sample_labels"]      # (N,)
     traj_frame_indices = traj["selected_frame_indices"]  # (T_traj,)
     voxel_spacing = traj["voxel_spacing"]             # (3,)
-    print("      States: %s  N_points=%d  voxel_spacing=%s"
-          % (states.shape, states.shape[1], voxel_spacing.tolist()))
+    spatial_shape = traj["spatial_shape"]             # (X, Y, Z)
+    print("      States: %s  N_points=%d  spatial_shape=%s  voxel_spacing=%s"
+          % (states.shape, states.shape[1], spatial_shape, voxel_spacing.tolist()))
+
+    # ── 2. Labels ────────────────────────────────────────────────────────────
+    labels_path = os.path.join(merge_dir, "final_labels_sequence.nii.gz")
+    if not os.path.exists(labels_path):
+        # Fallback to raw merged labels
+        labels_path = os.path.join(merge_dir, "merged_labels_sequence.nii.gz")
+    print("[2/9] Loading labels: %s" % labels_path)
+    labels_nifti = _load_labels_4d(labels_path)
+    labels_4d = _ensure_TXYZ(labels_nifti, expected_spatial_shape=spatial_shape)   # (T, X, Y, Z)
+    T, X, Y, Z = labels_4d.shape
+    spatial_shape = (X, Y, Z)
+    print("      Labels shape: %s (T=%d)" % (labels_4d.shape, T))
 
     # Align T dimension: trajectory may cover fewer frames than labels
     T_traj = states.shape[0]
@@ -270,7 +280,13 @@ def run_patient(
         topology_uncertainty_path=topo_unc_path if os.path.exists(topo_unc_path) else None,
     )
     unc_csv = save_mechanics_uncertainty(output_dir, unc_rows)
-    print("      Saved: %s" % unc_csv)
+    # ── 10. Render Plots ─────────────────────────────────────────────────────
+    if not skip_gif:
+        print("[10/10] Rendering mechanics & strain charts …")
+        from PlotCardiacMechanics import plot_all_mechanics
+        saved_plots = plot_all_mechanics(output_dir)
+        for name, path in saved_plots.items():
+            print("       Saved plot: %s" % path)
 
     elapsed = time.time() - t0
     print("\n--- Cardiac mechanics complete in %.1f s ---" % elapsed)

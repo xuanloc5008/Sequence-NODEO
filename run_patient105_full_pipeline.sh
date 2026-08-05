@@ -260,6 +260,18 @@ echo ">>> STEP 4/5: Bidirectional merge + Gaussian topology correction"
   --gif_duration   0.35 \
   2>&1 | tee "$RUN_DIR/${PATIENT_ID}_merge.log"
 
+echo "=== Applying Sector Area Correction ==="
+"$PYTHON_BIN" SectorCorrectNODEOLabels.py \
+  --input "$PATIENT_RESULT_DIR/final_labels_sequence.nii.gz" \
+  --output_dir "$PATIENT_RESULT_DIR" \
+  --output_name "final_labels_sequence_sector_corrected.nii.gz" \
+  --rv_deformation_dir "$ED_TO_ES_ROOT/$PATIENT_ID" \
+  --save_gif \
+  2>&1 | tee "$RUN_DIR/${PATIENT_ID}_sector_correction.log"
+
+cp "$PATIENT_RESULT_DIR/final_labels_sequence_sector_corrected.nii.gz" \
+   "$PATIENT_RESULT_DIR/final_labels_sequence.nii.gz"
+
 echo "    Merge outputs:"
 find "$PATIENT_RESULT_DIR" -maxdepth 1 -type f | sort | sed 's/^/      /'
 

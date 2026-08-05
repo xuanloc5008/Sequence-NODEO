@@ -2097,24 +2097,51 @@ def infer_pixel_spacing(image, input_was_3d):
 def load_nodeo_deformation_fields(directory, expected_frames, spatial_shape):
     """Load the source-to-target NODEO fields used for temporal RV propagation."""
     paths = sorted(glob.glob(os.path.join(directory, "df_t*.nii.gz")))
-    if len(paths) != int(expected_frames):
-        raise ValueError(
-            "Expected %d df_t*.nii.gz fields, found %d in %s"
-            % (expected_frames, len(paths), directory)
+    if len(paths) == expected_frames - 1:
+        # Prepend zero displacement field for frame 0 (ED)
+        sample = nib.load(paths[0]).get_fdata()
+        norm_sample = normalize_deformation_field(sample, spatial_shape=spatial_shape)
+        zero_field = np.zeros_like(norm_sample)
+        return [zero_field] + [
+            normalize_deformation_field(
+                nib.load(path).get_fdata(),
+                spatial_shape=spatial_shape,
+            )
+            for path in paths
+        ]
+    elif len(paths) == int(expected_frames):
+        return [
+            normalize_deformation_field(
+                nib.load(path).get_fdata(),
+                spatial_shape=spatial_shape,
+            )
+            for path in paths
+        ]
+    else:
+        print(
+            "[WARN] Found %d df_t*.nii.gz fields for %d label frames in %s; "
+            "falling back to Myo/LV anchor-affine propagation for RV."
+            % (len(paths), expected_frames, directory)
         )
-    return [
-        normalize_deformation_field(
-            nib.load(path).get_fdata(),
-            spatial_shape=spatial_shape,
-        )
-        for path in paths
-    ]
+        return None
 
 
 def run_file(config):
     image = nib.load(config.input)
     labels = image.get_fdata().astype(np.int16)
     input_was_3d = labels.ndim == 3
+    reordered_4d = False
+    if labels.ndim == 4:
+        # Check if shape is (X, Y, Z, T) where axis 3 is T and axis 2 is Z.
+        # In NODEO, Z (number of 2D slices) is typically smaller than X and Y (e.g. Z=10 vs X=73, Y=67).
+        # If axis 2 is Z and axis 3 is T (e.g. 73, 67, 10, 30), move T (axis 3) to front.
+        # If axis 0 is T and axis 3 is Z (e.g. 30, 73, 67, 10), it is already (T, X, Y, Z).
+        if labels.shape[2] < labels.shape[0] and labels.shape[2] < labels.shape[1]:
+            # Axis 2 is Z, axis 3 is T: (X, Y, Z, T) -> move T to front
+            labels = np.moveaxis(labels, -1, 0)
+            reordered_4d = True
+        # Otherwise labels is already (T, X, Y, Z) where axis 3 is Z.
+
     if config.pixel_spacing is None:
         pixel_spacing = infer_pixel_spacing(image, input_was_3d)
     else:
@@ -2144,7 +2171,7 @@ def run_file(config):
             candidate_paths = glob.glob(
                 os.path.join(candidate_dir, "df_t*.nii.gz")
             )
-            if len(candidate_paths) == labels.shape[0]:
+            if len(candidate_paths) in (labels.shape[0], labels.shape[0] - 1):
                 deformation_dir = candidate_dir
         if deformation_dir is not None:
             rv_deformation_fields = load_nodeo_deformation_fields(
@@ -2179,8 +2206,9 @@ def run_file(config):
 
     os.makedirs(config.output_dir, exist_ok=True)
     output_path = os.path.join(config.output_dir, config.output_name)
+    save_data = np.moveaxis(corrected, 0, -1) if reordered_4d else corrected
     nib.save(
-        nib.Nifti1Image(corrected.astype(np.int16), image.affine, image.header),
+        nib.Nifti1Image(save_data.astype(np.int16), image.affine, image.header),
         output_path,
     )
     slice_metrics_path = os.path.join(
