@@ -252,20 +252,38 @@ PY
 
 run_pinc() {
   ensure_raw
+  local before_gif="$PINC_RESULT_DIR/myo_before_reconstruction.gif"
+  local after_gif="$PINC_RESULT_DIR/myo_after_reconstruction.gif"
   if [[ -f "$PINC_RESULT_DIR/corrected_myo_sequence.nii.gz" && "$FORCE" != "1" ]]; then
     echo "=== Modified PINC: reusing $PINC_RESULT_DIR ==="
+  else
+    echo "=== Modified PINC 4D MYO reconstruction ==="
+    "$PYTHON_BIN" ReconstructMyocardiumPINC4D.py \
+      --sequence_npz "$SEQUENCE_NPZ" \
+      --result_dir "$RAW_RESULT_DIR" \
+      --output_dir "$PINC_RESULT_DIR" \
+      --epochs "$PINC_EPOCHS" \
+      --surface_batch "$PINC_SURFACE_BATCH" \
+      --physics_points "$PINC_PHYSICS_POINTS" \
+      --device "$DEVICE" \
+      2>&1 | tee "$RUN_DIR/${PATIENT_ID}_modified_pinc.log"
+  fi
+
+  if [[ "$SKIP_VISUALIZATION" == "1" ]]; then
     return
   fi
-  echo "=== Modified PINC 4D MYO reconstruction ==="
-  "$PYTHON_BIN" ReconstructMyocardiumPINC4D.py \
+  if [[ -f "$before_gif" && -f "$after_gif" && "$FORCE" != "1" ]]; then
+    echo "=== Modified PINC visualization: reusing two MYO GIFs ==="
+    return
+  fi
+  echo "=== Visualize MYO before and after PINC reconstruction ==="
+  "$PYTHON_BIN" VisualizePINCMyocardium4D.py \
     --sequence_npz "$SEQUENCE_NPZ" \
     --result_dir "$RAW_RESULT_DIR" \
-    --output_dir "$PINC_RESULT_DIR" \
-    --epochs "$PINC_EPOCHS" \
-    --surface_batch "$PINC_SURFACE_BATCH" \
-    --physics_points "$PINC_PHYSICS_POINTS" \
-    --device "$DEVICE" \
-    2>&1 | tee "$RUN_DIR/${PATIENT_ID}_modified_pinc.log"
+    --pinc_dir "$PINC_RESULT_DIR" \
+    --before_output "$before_gif" \
+    --after_output "$after_gif" \
+    --duration "$VIS_DURATION"
 }
 
 scenario_dir() {

@@ -72,7 +72,11 @@ python ReconstructMyocardiumPINC4D.py \
 
 The stage writes the corrected MYO mask sequence, corrected multi-label
 sequence, time-conditioned SDF samples, per-frame volume/flux diagnostics,
-training history, checkpoint, and zero-level meshes.
+training history, checkpoint, and zero-level meshes. Unless
+`--skip-visualization` is supplied, `--mode pinc` also writes two matched GIFs
+using the same MRI frames, intensity scale, and automatically selected ED-MYO
+slice: `myo_before_reconstruction.gif` for propagated MYO and
+`myo_after_reconstruction.gif` for reconstructed MYO.
 
 The inherited PINC part uses the official defaults: eight 512-unit hidden
 layers with skip layer 4, the active p-to-infinity auxiliary-field branch,
