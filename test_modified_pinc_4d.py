@@ -8,8 +8,14 @@ from ModifiedPINC4D import (
     conservation_flux_loss,
     frame_pinc_loss,
     interpolate_pointode_velocity,
+    pinc_area_bump,
     spatial_gradient,
     temporal_physics_loss,
+)
+from ReconstructMyocardiumPINC4D import (
+    build_parser,
+    estimate_local_sigmas,
+    sample_collocation,
 )
 
 
@@ -20,6 +26,45 @@ class StaticSphereField(torch.nn.Module):
 
 
 class ModifiedPINC4DTests(unittest.TestCase):
+    def test_defaults_match_official_pinc_setup(self):
+        config = build_parser().parse_args([
+            "--sequence_npz", "sequence.npz",
+            "--result_dir", "result",
+            "--output_dir", "output",
+        ])
+        self.assertEqual(config.hidden_dims, [512] * 8)
+        self.assertEqual(config.skip_in, [4])
+        self.assertTrue(np.isinf(config.p))
+        self.assertEqual(config.surface_batch, 16384)
+        self.assertEqual(config.epochs, 100000)
+        self.assertEqual(config.local_neighbors, 50)
+        self.assertAlmostEqual(config.global_sigma, 1.1)
+        self.assertEqual(config.lr_interval, 2000)
+        self.assertAlmostEqual(config.lr_factor, 0.99)
+        self.assertEqual(config.seed, 1234)
+
+    def test_area_bump_matches_official_pinc_function(self):
+        values = torch.tensor([-0.2, 0.0, 0.3])
+        expected = 1.0 - torch.tanh(values / 0.1).square()
+        torch.testing.assert_close(pinc_area_bump(values, 0.1), expected)
+
+    def test_sampler_uses_per_point_neighbor_sigma_and_global_domain(self):
+        points = np.stack([
+            np.linspace(-0.5, 0.5, 60),
+            np.zeros(60),
+            np.zeros(60),
+        ], axis=-1).astype(np.float32)
+        sigmas = estimate_local_sigmas(points, neighbors=50)
+        self.assertEqual(sigmas.shape, (60,))
+        self.assertTrue(np.all(sigmas > 0))
+        rng = np.random.default_rng(3)
+        collocation = sample_collocation(
+            points[:16], sigmas[:16], 1.1, 0.125, rng
+        )
+        self.assertEqual(collocation.shape, (18, 3))
+        self.assertTrue(np.all(collocation[-2:] >= -1.1))
+        self.assertTrue(np.all(collocation[-2:] <= 1.1))
+
     def test_network_has_time_conditioned_sdf_and_auxiliary_fields(self):
         model = TimeConditionedPINC(hidden_dims=(16, 16), skip_in=(), p=4)
         inputs = torch.randn(9, 4, requires_grad=True)

@@ -51,6 +51,11 @@ def smooth_dirac(values, epsilon=0.1):
     return epsilon / (math.pi * (epsilon * epsilon + values.square()))
 
 
+def pinc_area_bump(values, epsilon=0.1):
+    """Minimum-area bump function used by the official PINC implementation."""
+    return 1.0 - torch.tanh(values / epsilon).square()
+
+
 class TimeConditionedPINC(nn.Module):
     """PINC implicit network conditioned on normalized cardiac time.
 
@@ -61,11 +66,11 @@ class TimeConditionedPINC(nn.Module):
 
     def __init__(
             self,
-            hidden_dims=(256, 256, 256, 256, 256, 256),
-            skip_in=(3,),
+            hidden_dims=(512, 512, 512, 512, 512, 512, 512, 512),
+            skip_in=(4,),
             radius_init=1.0,
             beta=100.0,
-            p=100.0):
+            p=float("inf")):
         super().__init__()
         input_dim = 4
         dimensions = [input_dim] + list(hidden_dims) + [7]
@@ -217,10 +222,10 @@ def frame_pinc_loss(
         torch.sum(collocation_curl ** 2, dim=-1),
     )
 
-    surface_area_density = smooth_dirac(surface_sdf, epsilon) * torch.linalg.vector_norm(
+    surface_area_density = pinc_area_bump(surface_sdf, epsilon) * torch.linalg.vector_norm(
         surface_sdf_gradient, dim=-1
     )
-    collocation_area_density = smooth_dirac(
+    collocation_area_density = pinc_area_bump(
         collocation_sdf, epsilon
     ) * torch.linalg.vector_norm(collocation_sdf_gradient, dim=-1)
     area_loss = _weighted_pair_mean(surface_area_density, collocation_area_density)

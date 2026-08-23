@@ -113,21 +113,37 @@ def load_reconstruction_inputs(sequence_path, result_dir, myo_label=2):
     }
 
 
-def sample_surface_batch(points, count, rng):
+def estimate_local_sigmas(points, neighbors=50):
+    """PINC per-point sigma: distance to the 50th non-self neighbor."""
+    from scipy.spatial import cKDTree
+
+    points = np.asarray(points, dtype=np.float32)
+    neighbor_count = min(points.shape[0], int(neighbors) + 1)
+    distances, _ = cKDTree(points).query(points, k=neighbor_count)
+    if neighbor_count == 1:
+        return np.full(points.shape[0], 0.01, dtype=np.float32)
+    sigma = np.asarray(distances[..., -1], dtype=np.float32)
+    return np.maximum(sigma, 1.0e-6)
+
+
+def sample_surface_batch_with_sigma(points, sigmas, count, rng):
     if points.shape[0] >= count:
         indices = rng.choice(points.shape[0], size=count, replace=False)
     else:
         indices = rng.choice(points.shape[0], size=count, replace=True)
-    return points[indices]
+    return points[indices], sigmas[indices]
 
 
-def sample_collocation(surface_batch, local_sigma, global_fraction, rng):
+def sample_collocation(
+        surface_batch, local_sigmas, global_sigma, global_fraction, rng):
     local = surface_batch + rng.normal(
-        0.0, local_sigma, size=surface_batch.shape
-    ).astype(np.float32)
+        0.0, 1.0, size=surface_batch.shape
+    ).astype(np.float32) * local_sigmas[:, None]
     global_count = max(1, int(round(surface_batch.shape[0] * global_fraction)))
-    global_points = rng.uniform(-1.0, 1.0, size=(global_count, 3)).astype(np.float32)
-    return np.concatenate([np.clip(local, -1.0, 1.0), global_points], axis=0)
+    global_points = rng.uniform(
+        -global_sigma, global_sigma, size=(global_count, 3)
+    ).astype(np.float32)
+    return np.concatenate([local, global_points], axis=0)
 
 
 def evaluate_sdf_grid(model, shape, frame_times, device, chunk_size=32768):
@@ -270,6 +286,10 @@ def train(config):
             max_points=config.max_surface_points,
             seed=config.seed + frame_index,
         ))
+    local_sigma_clouds = [
+        estimate_local_sigmas(points, neighbors=config.local_neighbors)
+        for points in surface_clouds
+    ]
     # The ED entry above is the actual ED GT mask; other entries are propagated.
     print(
         "Frames: %d | ED local index: %d | surface points: %s"
@@ -301,7 +321,9 @@ def train(config):
         beta=config.beta,
         p=config.p,
     ).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
+    optimizer = torch.optim.Adam(
+        model.parameters(), lr=config.lr, weight_decay=config.weight_decay
+    )
     pinc_weights = PINCLossWeights(
         gradient=config.lambda_gradient,
         auxiliary_matching=config.lambda_auxiliary_matching,
@@ -313,7 +335,16 @@ def train(config):
     best_state = None
     stale_epochs = 0
     history = []
+    os.makedirs(config.output_dir, exist_ok=True)
+    checkpoint_dir = os.path.join(config.output_dir, "checkpoints")
+    os.makedirs(checkpoint_dir, exist_ok=True)
     for epoch in range(1, config.epochs + 1):
+        learning_rate = max(
+            config.lr * (config.lr_factor ** (epoch // config.lr_interval)),
+            config.min_lr,
+        )
+        for parameter_group in optimizer.param_groups:
+            parameter_group["lr"] = learning_rate
         model.train()
         frame_losses = []
         component_sums = {
@@ -324,9 +355,18 @@ def train(config):
             "area": 0.0,
         }
         for frame_index, surface_cloud in enumerate(surface_clouds):
-            surface_batch = sample_surface_batch(surface_cloud, config.surface_batch, rng)
+            surface_batch, local_sigma_batch = sample_surface_batch_with_sigma(
+                surface_cloud,
+                local_sigma_clouds[frame_index],
+                config.surface_batch,
+                rng,
+            )
             collocation = sample_collocation(
-                surface_batch, config.local_sigma, config.global_fraction, rng
+                surface_batch,
+                local_sigma_batch,
+                config.global_sigma,
+                config.global_fraction,
+                rng,
             )
             frame_loss = frame_pinc_loss(
                 model,
@@ -369,6 +409,7 @@ def train(config):
             "pinc": float(pinc_loss.detach()),
             "advection": float(physics["advection"].detach()),
             "conservation_flux": float(physics["conservation_flux"].detach()),
+            "learning_rate": learning_rate,
         }
         row.update({name: value / frame_count for name, value in component_sums.items()})
         history.append(row)
@@ -376,25 +417,39 @@ def train(config):
         if best_loss is None or current < best_loss - config.early_stopping_delta:
             best_loss = current
             stale_epochs = 0
-            best_state = copy.deepcopy(model.state_dict())
+            if config.restore_best:
+                best_state = copy.deepcopy(model.state_dict())
         else:
             stale_epochs += 1
         if epoch == 1 or epoch % config.print_every == 0:
             print(
-                "Epoch %d total=%.6g PINC=%.6g adv=%.6g CF=%.6g"
+                "Epoch %d total=%.6g PINC=%.6g adv=%.6g CF=%.6g lr=%.6g"
                 % (
                     epoch,
                     row["total"],
                     row["pinc"],
                     row["advection"],
                     row["conservation_flux"],
+                    learning_rate,
                 )
             )
+        if config.checkpoint_frequency > 0 and epoch % config.checkpoint_frequency == 0:
+            checkpoint = {
+                "epoch": epoch,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+            }
+            torch.save(
+                checkpoint,
+                os.path.join(checkpoint_dir, "pinc_epoch_%06d.pt" % epoch),
+            )
+            torch.save(checkpoint, os.path.join(checkpoint_dir, "latest.pt"))
         if config.early_stopping_patience > 0 and stale_epochs >= config.early_stopping_patience:
             print("Early stopping at epoch %d." % epoch)
             break
 
-    model.load_state_dict(best_state)
+    if config.restore_best and best_state is not None:
+        model.load_state_dict(best_state)
     model.eval()
     final_physics = temporal_physics_loss(
         model,
@@ -433,17 +488,18 @@ def build_parser():
     parser.add_argument("--result_dir", required=True)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--myo_label", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=3000)
-    parser.add_argument("--surface_batch", type=int, default=1024)
-    parser.add_argument("--max_surface_points", type=int, default=8192)
+    parser.add_argument("--epochs", type=int, default=100000)
+    parser.add_argument("--surface_batch", type=int, default=16384)
+    parser.add_argument("--max_surface_points", type=int, default=0)
     parser.add_argument("--physics_points", type=int, default=4096)
-    parser.add_argument("--hidden_dims", type=int, nargs="+", default=[256] * 6)
-    parser.add_argument("--skip_in", type=int, nargs="+", default=[3])
+    parser.add_argument("--hidden_dims", type=int, nargs="+", default=[512] * 8)
+    parser.add_argument("--skip_in", type=int, nargs="+", default=[4])
     parser.add_argument("--radius_init", type=float, default=1.0)
     parser.add_argument("--beta", type=float, default=100.0)
-    parser.add_argument("--p", type=float, default=100.0)
+    parser.add_argument("--p", type=float, default=float("inf"))
     parser.add_argument("--epsilon", type=float, default=0.1)
-    parser.add_argument("--local_sigma", type=float, default=0.02)
+    parser.add_argument("--local_neighbors", type=int, default=50)
+    parser.add_argument("--global_sigma", type=float, default=1.1)
     parser.add_argument("--global_fraction", type=float, default=0.125)
     parser.add_argument("--lambda_gradient", type=float, default=0.1)
     parser.add_argument("--lambda_auxiliary_matching", type=float, default=0.0001)
@@ -455,13 +511,19 @@ def build_parser():
     parser.add_argument("--velocity_neighbors", type=int, default=8)
     parser.add_argument("--max_velocity_support", type=int, default=16384)
     parser.add_argument("--lr", type=float, default=0.001)
-    parser.add_argument("--grad_clip", type=float, default=1.0)
-    parser.add_argument("--early_stopping_patience", type=int, default=300)
+    parser.add_argument("--lr_interval", type=int, default=2000)
+    parser.add_argument("--lr_factor", type=float, default=0.99)
+    parser.add_argument("--min_lr", type=float, default=5.0e-6)
+    parser.add_argument("--weight_decay", type=float, default=0.0)
+    parser.add_argument("--grad_clip", type=float, default=0.0)
+    parser.add_argument("--early_stopping_patience", type=int, default=0)
     parser.add_argument("--early_stopping_delta", type=float, default=1.0e-7)
-    parser.add_argument("--print_every", type=int, default=25)
+    parser.add_argument("--restore_best", action="store_true")
+    parser.add_argument("--checkpoint_frequency", type=int, default=1000)
+    parser.add_argument("--print_every", type=int, default=1000)
     parser.add_argument("--inference_chunk_size", type=int, default=32768)
     parser.add_argument("--no_meshes", action="store_true")
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--device", default="cuda:0")
     return parser
 

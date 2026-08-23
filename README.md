@@ -54,7 +54,7 @@ and the frame-to-frame Conservation-Flux loss. No topology loss is used.
 Run it through the unified workflow:
 
 ```bash
-PINC_EPOCHS=3000 ./run_pointode_pipeline.sh \
+PINC_EPOCHS=100000 ./run_pointode_pipeline.sh \
   --raw /path/to/patient110_4d.nii.gz \
   --run-dir /path/to/run/patient110 \
   --mode pinc
@@ -73,6 +73,13 @@ python ReconstructMyocardiumPINC4D.py \
 The stage writes the corrected MYO mask sequence, corrected multi-label
 sequence, time-conditioned SDF samples, per-frame volume/flux diagnostics,
 training history, checkpoint, and zero-level meshes.
+
+The inherited PINC part uses the official defaults: eight 512-unit hidden
+layers with skip layer 4, the active p-to-infinity auxiliary-field branch,
+16,384 surface samples, per-point sigma from the 50th non-self neighbor,
+global samples in `[-1.1, 1.1]^3`, the PINC `tanh` area bump, 100,000 epochs,
+and step learning-rate decay every 2,000 epochs. The time, advection, and
+Conservation-Flux terms remain the proposal-specific extensions.
 
 ## Detailed usage
 
