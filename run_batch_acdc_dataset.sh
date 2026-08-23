@@ -28,8 +28,8 @@ NODEO_REPO="${NODEO_REPO:-$SCRIPT_DIR}"
 MODE="${1:-testing}"     # testing, training, or all
 OUTPUT_ROOT="${2:-/Volumes/Transcend/NODEO_runs}"
 
-ACDC_TESTING_DIR="/Volumes/Transcend/ACDC/database/testing"
-ACDC_TRAINING_DIR="/Volumes/Transcend/ACDC/database/training"
+ACDC_TESTING_DIR="${ACDC_TESTING_DIR:-/workspace/ACDC/database/testing}"
+ACDC_TRAINING_DIR="${ACDC_TRAINING_DIR:-/Transcend/ACDC/database/training}"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 DEVICE="${DEVICE:-cuda:0}"

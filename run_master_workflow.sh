@@ -23,10 +23,38 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 DEVICE="${DEVICE:-cuda:0}"         # use cuda:0 or cpu
 
 NUM_POINTS="${NUM_POINTS:-8192}"
-EPOCHES="${EPOCHES:-300}"
+EPOCHES="${EPOCHES:-800}"
+LEARNING_RATE="${LEARNING_RATE:-0.001}"
+STEP_SIZE="${STEP_SIZE:-1.0}"
+VELOCITY_SCALE="${VELOCITY_SCALE:-0.10}"
+CHAMFER_CHUNK_SIZE="${CHAMFER_CHUNK_SIZE:-1024}"
+LAMBDA_DENSE_NCC="${LAMBDA_DENSE_NCC:-0.30}"
+LAMBDA_ENDPOINT="${LAMBDA_ENDPOINT:-0.10}"
+LAMBDA_CARDIAC_EDGE_NCC="${LAMBDA_CARDIAC_EDGE_NCC:-0.20}"
+NCC_WINDOW="${NCC_WINDOW:-5}"
+DENSE_SPLAT_SIGMA="${DENSE_SPLAT_SIGMA:-1.5}"
+CARDIAC_ROI_DILATION="${CARDIAC_ROI_DILATION:-8}"
+CARDIAC_ROI_SOFT_SIGMA="${CARDIAC_ROI_SOFT_SIGMA:-1.5}"
+CARDIAC_EDGE_LABELS="${CARDIAC_EDGE_LABELS:-1 2 3}"
+CARDIAC_EDGE_CLASS_WEIGHTS="${CARDIAC_EDGE_CLASS_WEIGHTS:-2 1 1}"
+CLASS_BOUNDARY_SAMPLING="${CLASS_BOUNDARY_SAMPLING:-1}"
+CLASS_BOUNDARY_LABELS="${CLASS_BOUNDARY_LABELS:-1 2 3}"
+CLASS_BOUNDARY_FRACTION="${CLASS_BOUNDARY_FRACTION:-0.75}"
+CLASS_BOUNDARY_WEIGHTS="${CLASS_BOUNDARY_WEIGHTS:-1 1 1}"
+LR_SCHEDULER="${LR_SCHEDULER:-plateau}"
+LR_SCHEDULER_PATIENCE="${LR_SCHEDULER_PATIENCE:-60}"
+LR_SCHEDULER_FACTOR="${LR_SCHEDULER_FACTOR:-0.5}"
+LR_SCHEDULER_THRESHOLD="${LR_SCHEDULER_THRESHOLD:-1e-5}"
+MIN_LEARNING_RATE="${MIN_LEARNING_RATE:-0.00005}"
+EARLY_STOPPING_PATIENCE="${EARLY_STOPPING_PATIENCE:-200}"
 N_CIRC_SECTORS="${N_CIRC_SECTORS:-6}"
 N_LONG_LEVELS="${N_LONG_LEVELS:-3}"
 SIGMA_MM="${SIGMA_MM:-5.0}"
+
+read -r -a CARDIAC_EDGE_LABEL_ARGS <<< "$CARDIAC_EDGE_LABELS"
+read -r -a CARDIAC_EDGE_WEIGHT_ARGS <<< "$CARDIAC_EDGE_CLASS_WEIGHTS"
+read -r -a CLASS_BOUNDARY_LABEL_ARGS <<< "$CLASS_BOUNDARY_LABELS"
+read -r -a CLASS_BOUNDARY_WEIGHT_ARGS <<< "$CLASS_BOUNDARY_WEIGHTS"
 
 RAW_NII="${PATIENT_DATA_DIR}/${PATIENT_ID}_4d.nii.gz"
 PREPROCESS_DIR="$RUN_DIR/preprocessed"
@@ -80,14 +108,64 @@ mapfile -d '' DISCOVERED_LABELS < <(
 # STEP 2: Bidirectional PointODE Registration (ED -> ES & ES -> ED)
 # ─────────────────────────────────────────────────────────────────────────────
 echo -e "\n>>> STEP 2/6: PointODE Registration ED -> ES (Forward Arc)"
+COMMON_REG_ARGS=(
+  --device "$DEVICE"
+  --registration_dim 3
+  --point_sampling gradient
+  --num_points "$NUM_POINTS"
+  --class_boundary_labels "${CLASS_BOUNDARY_LABEL_ARGS[@]}"
+  --class_boundary_fraction "$CLASS_BOUNDARY_FRACTION"
+  --class_boundary_weights "${CLASS_BOUNDARY_WEIGHT_ARGS[@]}"
+  --point_hidden_channels 64
+  --point_coarse_channels 96
+  --point_coarse_points 1024
+  --point_neighbors 16
+  --point_ode_iterations 4
+  --point_smoothing_passes 1
+  --steps_per_interval 4
+  --ode_solver Euler
+  --STEP_SIZE "$STEP_SIZE"
+  --velocity_scale "$VELOCITY_SCALE"
+  --epoches "$EPOCHES"
+  --lr "$LEARNING_RATE"
+  --lr_scheduler "$LR_SCHEDULER"
+  --lr_scheduler_factor "$LR_SCHEDULER_FACTOR"
+  --lr_scheduler_patience "$LR_SCHEDULER_PATIENCE"
+  --lr_scheduler_threshold "$LR_SCHEDULER_THRESHOLD"
+  --min_learning_rate "$MIN_LEARNING_RATE"
+  --chamfer_chunk_size "$CHAMFER_CHUNK_SIZE"
+  --lambda_feature 0.10
+  --lambda_dense_ncc "$LAMBDA_DENSE_NCC"
+  --lambda_endpoint "$LAMBDA_ENDPOINT"
+  --lambda_cardiac_edge_ncc "$LAMBDA_CARDIAC_EDGE_NCC"
+  --cardiac_edge_labels "${CARDIAC_EDGE_LABEL_ARGS[@]}"
+  --cardiac_edge_class_weights "${CARDIAC_EDGE_WEIGHT_ARGS[@]}"
+  --ncc_scales 1 2 4
+  --ncc_window "$NCC_WINDOW"
+  --dense_splat_sigma "$DENSE_SPLAT_SIGMA"
+  --cardiac_roi_dilation "$CARDIAC_ROI_DILATION"
+  --cardiac_roi_soft_sigma "$CARDIAC_ROI_SOFT_SIGMA"
+  --lambda_smooth 0.20
+  --lambda_rigid 0.05
+  --lambda_acceleration 0.05
+  --lambda_v 0.0001
+  --grad_clip 1.0
+  --early_stopping_patience "$EARLY_STOPPING_PATIENCE"
+  --early_stopping_delta 1e-6
+  --print_every 20
+  --dense_field_mode gaussian
+  --dense_interpolation_neighbors 8
+  --no_gaussian_correction
+  --labelled_slices_only
+)
+if [[ "$CLASS_BOUNDARY_SAMPLING" == "1" ]]; then
+  COMMON_REG_ARGS+=(--class_boundary_sampling)
+fi
+
 "$PYTHON_BIN" PointCloudSequentialRegistration.py \
+  "${COMMON_REG_ARGS[@]}" \
   --sequence_patterns "$SEQUENCE_NPZ" \
   --patient_ids "$PATIENT_ID" \
-  --device "$DEVICE" \
-  --registration_dim 3 \
-  --point_sampling gradient \
-  --num_points "$NUM_POINTS" \
-  --epoches "$EPOCHES" \
   --savepath "$ED_TO_ES_ROOT" \
   --source_frame ed \
   --target_frame es \
@@ -97,13 +175,9 @@ echo -e "\n>>> STEP 2/6: PointODE Registration ED -> ES (Forward Arc)"
 
 echo -e "\n>>> STEP 3/6: PointODE Registration ES -> ED (Backward Wrapped Arc)"
 "$PYTHON_BIN" PointCloudSequentialRegistration.py \
+  "${COMMON_REG_ARGS[@]}" \
   --sequence_patterns "$SEQUENCE_NPZ" \
   --patient_ids "$PATIENT_ID" \
-  --device "$DEVICE" \
-  --registration_dim 3 \
-  --point_sampling gradient \
-  --num_points "$NUM_POINTS" \
-  --epoches "$EPOCHES" \
   --savepath "$ES_TO_ED_ROOT" \
   --source_frame es \
   --target_frame ed \

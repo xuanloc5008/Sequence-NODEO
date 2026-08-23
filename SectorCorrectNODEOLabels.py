@@ -1504,6 +1504,28 @@ def correct_slice(
     )
 
 
+def fill_overall_topology_holes(label_slice):
+    """
+    Find holes in the combined foreground mask and fill them with the nearest valid label.
+    This acts as a final topology guard to prevent internal holes inside the anatomy.
+    """
+    foreground = label_slice > 0
+    if not np.any(foreground):
+        return label_slice
+
+    filled = ndimage.binary_fill_holes(foreground)
+    holes = filled & ~foreground
+    if not np.any(holes):
+        return label_slice
+
+    out = label_slice.copy()
+    # Find nearest foreground pixel for each hole pixel
+    distances, indices = ndimage.distance_transform_edt(~foreground, return_indices=True)
+    nearest_labels = out[indices[0], indices[1]]
+    out[holes] = nearest_labels[holes]
+    return out
+
+
 def neighboring_rv_reference(sequence, time_index, slice_index):
     """Pick a same-frame adjacent-slice RV reference for initialization."""
     current = sequence[time_index, :, :, slice_index] == RV_LABEL
@@ -1558,7 +1580,8 @@ def correct_label_sequence(
         anatomy_gaussian_sigma=0.8,
         enforce_rv_myo_attachment=True,
         rv_myo_max_gap=0,
-        rv_myo_min_contact_pixels=8):
+        rv_myo_min_contact_pixels=8,
+        enforce_edt_hole_filling=True):
     """Apply the workflow to [T,X,Y,Z] or [X,Y,Z] labels."""
     n_sectors, window_size = validate_sector_config(n_sectors, window_size)
     if contour_window is None:
@@ -1615,24 +1638,12 @@ def correct_label_sequence(
             )
         sequence = restrict_labels_to_slices(sequence, allowed_slices)
         corrected = sequence.copy()
-    if rv_deformation_fields is not None:
-        rv_deformation_fields = list(rv_deformation_fields)
-        if len(rv_deformation_fields) != sequence.shape[0]:
-            raise ValueError(
-                "Expected %d RV deformation fields, got %d"
-                % (sequence.shape[0], len(rv_deformation_fields))
-            )
+
     slice_rows = []
     sector_rows = []
 
     for time_index in range(sequence.shape[0]):
-        propagated_rv_frame = None
-        if time_index > 0 and rv_deformation_fields is not None:
-            propagated_rv_frame = propagate_rv_between_nodeo_fields(
-                corrected[time_index - 1] == RV_LABEL,
-                previous_field=rv_deformation_fields[time_index - 1],
-                current_field=rv_deformation_fields[time_index],
-            )
+
         for slice_index in range(sequence.shape[3]):
             if allowed_slices is not None and not allowed_slices[slice_index]:
                 corrected[time_index, :, :, slice_index] = 0
@@ -1660,22 +1671,14 @@ def correct_label_sequence(
                     window_size=window_size,
                     contour_window=contour_window,
                     pixel_spacing=pixel_spacing,
-                    previous_corrected_slice=(
-                        corrected[time_index - 1, :, :, slice_index]
-                        if time_index > 0
-                        else None
-                    ),
-                    propagated_rv_reference=(
-                        propagated_rv_frame[:, :, slice_index]
-                        if propagated_rv_frame is not None
-                        else None
-                    ),
+                    previous_corrected_slice=None,
+                    propagated_rv_reference=None,
                     rv_neighbor_reference=neighboring_rv_reference(
                         sequence,
                         time_index,
                         slice_index,
                     ),
-                    rv_temporal_weight=rv_temporal_weight,
+                    rv_temporal_weight=0.0,
                     rv_temporal_max_area_change=rv_temporal_max_area_change,
                     rv_temporal_max_scale_step=rv_temporal_max_scale_step,
                     rv_closing_radius=rv_closing_radius,
@@ -1721,6 +1724,12 @@ def correct_label_sequence(
                 rv_summary["rv_myo_attached"] = int(
                     rv_summary["rv_myo_contact_pixels"] > 0
                 )
+            
+            # --- Final topology guard to fill internal holes ---
+            if enforce_edt_hole_filling:
+                after_slice = fill_overall_topology_holes(after_slice)
+            after_metrics = topology_metrics(after_slice)
+
             corrected[time_index, :, :, slice_index] = after_slice
             slice_rows.append({
                 "time_index": int(time_index),
@@ -2164,21 +2173,8 @@ def run_file(config):
         )
 
     rv_deformation_fields = None
-    if not input_was_3d and config.postprocess_mode == "sector":
-        deformation_dir = config.rv_deformation_dir
-        if deformation_dir is None:
-            candidate_dir = os.path.dirname(os.path.abspath(config.input))
-            candidate_paths = glob.glob(
-                os.path.join(candidate_dir, "df_t*.nii.gz")
-            )
-            if len(candidate_paths) in (labels.shape[0], labels.shape[0] - 1):
-                deformation_dir = candidate_dir
-        if deformation_dir is not None:
-            rv_deformation_fields = load_nodeo_deformation_fields(
-                deformation_dir,
-                expected_frames=labels.shape[0],
-                spatial_shape=labels.shape[1:],
-            )
+
+
 
     corrected, slice_rows, sector_rows = correct_label_sequence(
         labels,
@@ -2583,6 +2579,7 @@ def build_argument_parser():
         default=4,
         help="Nearest-neighbor display scale used to make small ROI labels readable.",
     )
+
     return parser
 
 
