@@ -31,6 +31,7 @@ Modes:
   --mode preprocess         Crop/resample only
   --mode register           Preprocess if needed, then ED->ES PointODE
   --mode gaussian           Raw + Gaussian splatting
+  --mode pinc               Raw + modified PINC 4D MYO reconstruction
   --mode sector             Raw + sector correction
   --mode contour            Raw + Gaussian + sector + Gaussian contours
   --mode visualize          Rebuild GIFs for available scenarios
@@ -68,7 +69,7 @@ while (($#)); do
 done
 
 case "$MODE" in
-  preprocess|register|gaussian|sector|contour|visualize|full|ablation) ;;
+  preprocess|register|gaussian|pinc|sector|contour|visualize|full|ablation) ;;
   *) echo "ERROR: invalid --mode: $MODE" >&2; exit 2 ;;
 esac
 case "$SCENARIO" in
@@ -96,6 +97,7 @@ fi
 RAW_RESULT_ROOT="$RUN_DIR/results/raw"
 RAW_RESULT_DIR="$RAW_RESULT_ROOT/$PATIENT_ID"
 ABLATION_ROOT="$RUN_DIR/results/ablation"
+PINC_RESULT_DIR="$RUN_DIR/results/modified_pinc/$PATIENT_ID"
 MASK_PATH="$RAW_RESULT_DIR/labelled_slice_mask.npy"
 
 if [[ -n "$EXISTING_RAW_RESULT" ]]; then
@@ -115,6 +117,9 @@ LAMBDA_CARDIAC_EDGE_NCC="${LAMBDA_CARDIAC_EDGE_NCC:-0.10}"
 ANATOMY_GAUSSIAN_SIGMA="${ANATOMY_GAUSSIAN_SIGMA:-0.8}"
 RV_MYO_MIN_CONTACT_PIXELS="${RV_MYO_MIN_CONTACT_PIXELS:-12}"
 VIS_DURATION="${VIS_DURATION:-0.35}"
+PINC_EPOCHS="${PINC_EPOCHS:-3000}"
+PINC_SURFACE_BATCH="${PINC_SURFACE_BATCH:-1024}"
+PINC_PHYSICS_POINTS="${PINC_PHYSICS_POINTS:-4096}"
 
 cd "$SCRIPT_DIR"
 mkdir -p "$PREPROCESS_DIR" "$RUN_DIR/results" "$ABLATION_ROOT"
@@ -243,6 +248,24 @@ np.save(output_path, mask.astype(bool))
 print("Labelled Z slices:", np.flatnonzero(mask).tolist())
 PY
   fi
+}
+
+run_pinc() {
+  ensure_raw
+  if [[ -f "$PINC_RESULT_DIR/corrected_myo_sequence.nii.gz" && "$FORCE" != "1" ]]; then
+    echo "=== Modified PINC: reusing $PINC_RESULT_DIR ==="
+    return
+  fi
+  echo "=== Modified PINC 4D MYO reconstruction ==="
+  "$PYTHON_BIN" ReconstructMyocardiumPINC4D.py \
+    --sequence_npz "$SEQUENCE_NPZ" \
+    --result_dir "$RAW_RESULT_DIR" \
+    --output_dir "$PINC_RESULT_DIR" \
+    --epochs "$PINC_EPOCHS" \
+    --surface_batch "$PINC_SURFACE_BATCH" \
+    --physics_points "$PINC_PHYSICS_POINTS" \
+    --device "$DEVICE" \
+    2>&1 | tee "$RUN_DIR/${PATIENT_ID}_modified_pinc.log"
 }
 
 scenario_dir() {
@@ -404,6 +427,7 @@ case "$MODE" in
   preprocess) run_preprocess ;;
   register) run_registration ;;
   gaussian) run_gaussian_scenario ;;
+  pinc) run_pinc ;;
   sector) run_sector_scenario ;;
   contour) run_full_scenario ;;
   visualize)
@@ -449,5 +473,6 @@ echo "Patient:          $PATIENT_ID"
 echo "Sequence NPZ:     $SEQUENCE_NPZ"
 echo "Raw result:       $RAW_RESULT_DIR"
 echo "Ablation root:    $ABLATION_ROOT"
+echo "Modified PINC:    $PINC_RESULT_DIR"
 echo "Final labels:     $(scenario_dir raw_gaussian_sector_contour)/final_labels_sequence.nii.gz"
 echo "Ablation summary: $ABLATION_ROOT/ablation_summary.csv"

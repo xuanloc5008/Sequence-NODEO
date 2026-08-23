@@ -120,6 +120,7 @@ def save_pointcloud_sequence_result(
         result,
         sequence,
         selected_indices,
+        frame_times=None,
         labels=None,
         label_available=None,
         eval_labels=(1, 2, 3),
@@ -419,6 +420,11 @@ def save_pointcloud_sequence_result(
         target_points=np.stack([value.numpy()[0] for value in result["target_points"]], axis=0),
         target_features=np.stack([value.numpy()[0] for value in result["target_features"]], axis=0),
         selected_frame_indices=np.asarray(selected_indices, dtype=np.int32),
+        frame_times=np.asarray(
+            np.arange(len(selected_indices), dtype=np.float32)
+            if frame_times is None else frame_times,
+            dtype=np.float32,
+        ),
         spatial_shape=np.asarray(shape, dtype=np.int32),
         voxel_spacing=np.asarray(
             (1.0,) * len(shape) if voxel_spacing is None else voxel_spacing,
@@ -525,6 +531,7 @@ def process_patient(config, device, patient_path):
         result,
         sequence,
         selected_indices,
+        frame_times=config.frame_times.detach().cpu().numpy(),
         labels=labels,
         label_available=label_available,
         eval_labels=config.eval_labels,

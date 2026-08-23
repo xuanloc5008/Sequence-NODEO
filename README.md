@@ -25,7 +25,7 @@ Run the four post-processing ablations from one shared registration:
 The scenarios are `raw`, `raw_gaussian`, `raw_sector`, and
 `raw_gaussian_sector_contour`. Run only one with `--mode ablation --scenario
 raw_sector`. Individual pipeline stages use `--mode preprocess`, `register`,
-`gaussian`, `sector`, `contour`, or `visualize`. Use `--raw-result DIR` and
+`gaussian`, `pinc`, `sector`, `contour`, or `visualize`. Use `--raw-result DIR` and
 `--sequence-npz FILE` to reuse an existing registration.
 
 The default production preset is CUDA, 12,288 points, 1,200 epochs, multi-scale
@@ -42,6 +42,37 @@ one 2x3 registration/label GIF per source-labelled Z slice.
 `run_ed_to_es_gaussian_test.sh` remains only as a compatibility shim. The
 bidirectional/full-cycle research workflow remains available separately through
 `run_patient_pointode_end_to_end.sh`.
+
+### Modified PINC 4D myocardium reconstruction
+
+The patient-specific modified PINC stage keeps PointODE frozen and learns one
+time-conditioned implicit field for all selected frames. ED surface samples come
+from ED ground truth; the other surface samples come from propagated MYO masks.
+The inherited PINC geometry loss is optimized together with level-set advection
+and the frame-to-frame Conservation-Flux loss. No topology loss is used.
+
+Run it through the unified workflow:
+
+```bash
+PINC_EPOCHS=3000 ./run_pointode_pipeline.sh \
+  --raw /path/to/patient110_4d.nii.gz \
+  --run-dir /path/to/run/patient110 \
+  --mode pinc
+```
+
+Or run the reconstruction stage on an existing PointODE result:
+
+```bash
+python ReconstructMyocardiumPINC4D.py \
+  --sequence_npz /path/to/patient110_sequence.npz \
+  --result_dir /path/to/results/raw/patient110 \
+  --output_dir /path/to/results/modified_pinc/patient110 \
+  --device cuda:0
+```
+
+The stage writes the corrected MYO mask sequence, corrected multi-label
+sequence, time-conditioned SDF samples, per-frame volume/flux diagnostics,
+training history, checkpoint, and zero-level meshes.
 
 ## Detailed usage
 
