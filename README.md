@@ -25,7 +25,7 @@ Run the four post-processing ablations from one shared registration:
 The scenarios are `raw`, `raw_gaussian`, `raw_sector`, and
 `raw_gaussian_sector_contour`. Run only one with `--mode ablation --scenario
 raw_sector`. Individual pipeline stages use `--mode preprocess`, `register`,
-`gaussian`, `pinc`, `sector`, `contour`, or `visualize`. Use `--raw-result DIR` and
+`gaussian`, `physgaussian`, `sector`, `contour`, or `visualize`. Use `--raw-result DIR` and
 `--sequence-npz FILE` to reuse an existing registration.
 
 The default production preset is CUDA, 12,288 points, 1,200 epochs, multi-scale
@@ -43,47 +43,51 @@ one 2x3 registration/label GIF per source-labelled Z slice.
 bidirectional/full-cycle research workflow remains available separately through
 `run_patient_pointode_end_to_end.sh`.
 
-### Modified PINC 4D myocardium reconstruction
+### PhysGaussian-inspired 4D myocardium reconstruction
 
-The patient-specific modified PINC stage keeps PointODE frozen and learns one
-time-conditioned implicit field for all selected frames. ED surface samples come
-from ED ground truth; the other surface samples come from propagated MYO masks.
-The inherited PINC geometry loss is optimized together with level-set advection
-and the frame-to-frame Conservation-Flux loss. No topology loss is used.
+This patient-specific stage keeps PointODE frozen and fills the ED myocardium
+with persistent anisotropic material Gaussians. Their reference centers and
+covariances follow the PointODE motion using the PhysGaussian relation
+`A_t = F_t A_0 F_t^T`. The Gaussian parameters for non-ED frames are then
+corrected jointly using volumetric mask reconstruction, particle/covariance
+advection, and the frame-to-frame Conservation-Flux loss. No RGB cameras, MPM,
+global pretraining, an implicit neural field, or topology loss are used.
+The implementation was designed against XPandora/PhysGaussian commit
+`8339ed6aa2cd5d50e1001a254a3d95aea678a956`; no third-party source is vendored.
 
 Run it through the unified workflow:
 
 ```bash
-PINC_EPOCHS=100000 ./run_pointode_pipeline.sh \
+PHYS_GAUSSIAN_MAX_MINUTES=60 ./run_pointode_pipeline.sh \
   --raw /path/to/patient110_4d.nii.gz \
   --run-dir /path/to/run/patient110 \
-  --mode pinc
+  --mode physgaussian
 ```
 
 Or run the reconstruction stage on an existing PointODE result:
 
 ```bash
-python ReconstructMyocardiumPINC4D.py \
+python ReconstructMyocardiumPhysGaussian.py \
   --sequence_npz /path/to/patient110_sequence.npz \
   --result_dir /path/to/results/raw/patient110 \
-  --output_dir /path/to/results/modified_pinc/patient110 \
+  --output_dir /path/to/results/physgaussian/patient110 \
   --device cuda:0
 ```
 
 The stage writes the corrected MYO mask sequence, corrected multi-label
-sequence, time-conditioned SDF samples, per-frame volume/flux diagnostics,
-training history, checkpoint, and zero-level meshes. Unless
-`--skip-visualization` is supplied, `--mode pinc` also writes two matched GIFs
+sequence, Gaussian density and 4D material parameters, per-frame volume/flux
+diagnostics, training history, checkpoint, and density-level meshes. Unless
+`--skip-visualization` is supplied, `--mode physgaussian` also writes two matched GIFs
 using the same MRI frames, intensity scale, and automatically selected ED-MYO
 slice: `myo_before_reconstruction.gif` for propagated MYO and
 `myo_after_reconstruction.gif` for reconstructed MYO.
 
-The inherited PINC part uses the official defaults: eight 512-unit hidden
-layers with skip layer 4, the active p-to-infinity auxiliary-field branch,
-16,384 surface samples, per-point sigma from the 50th non-self neighbor,
-global samples in `[-1.1, 1.1]^3`, the PINC `tanh` area bump, 100,000 epochs,
-and step learning-rate decay every 2,000 epochs. The time, advection, and
-Conservation-Flux terms remain the proposal-specific extensions.
+The RTX 4090 preset uses at most 5,000 optimization epochs, 1,024 material
+Gaussians, 2,048 reconstruction samples per frame, 2,048 flux quadrature
+points, and a 60-minute wall-clock stopping limit. These values can be changed
+with `PHYS_GAUSSIAN_EPOCHS`, `PHYS_GAUSSIAN_COUNT`,
+`PHYS_GAUSSIAN_RECON_POINTS`, `PHYS_GAUSSIAN_PHYSICS_POINTS`, and
+`PHYS_GAUSSIAN_MAX_MINUTES`.
 
 ## Detailed usage
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create matched before/after MYO-on-MRI GIFs for Modified PINC."""
+"""Create matched before/after MYO-on-MRI GIFs for PhysGaussian correction."""
 
 import argparse
 import os
@@ -13,13 +13,13 @@ from matplotlib.patches import Patch
 import nibabel as nib
 import numpy as np
 
-from ReconstructMyocardiumPINC4D import load_reconstruction_inputs
+from ReconstructMyocardiumPhysGaussian import load_reconstruction_inputs
 from VisualizePointCloud4D import _gray_rgb, _intensity_limits, extract_slice
 from VisualizeRegistrationGIF import LABEL_COLORS, overlay_label
 
 
-def load_pinc_visualization_data(
-        sequence_npz, result_dir, pinc_dir, myo_label=2):
+def load_physgaussian_visualization_data(
+        sequence_npz, result_dir, reconstruction_dir, myo_label=2):
     inputs = load_reconstruction_inputs(
         sequence_npz, result_dir, myo_label=myo_label
     )
@@ -33,7 +33,9 @@ def load_pinc_visualization_data(
     mri = sequence[selected]
     before_myo = inputs["frame_labels"] == int(myo_label)
 
-    corrected_path = os.path.join(pinc_dir, "corrected_myo_sequence.nii.gz")
+    corrected_path = os.path.join(
+        reconstruction_dir, "corrected_myo_sequence.nii.gz"
+    )
     if not os.path.isfile(corrected_path):
         raise FileNotFoundError(corrected_path)
     after_myo = np.asarray(nib.load(corrected_path).get_fdata() > 0.5, dtype=bool)
@@ -61,7 +63,7 @@ def resolve_myo_slice(data, slice_axis="z", slice_index=None):
     axis = axis_by_name[slice_axis]
     spatial_shape = data["mri"].shape[1:]
     if len(spatial_shape) != 3:
-        raise ValueError("PINC MYO visualization requires a 3D+t MRI sequence")
+        raise ValueError("PhysGaussian MYO visualization requires a 3D+t sequence")
     if slice_index is None:
         ed_mask = data["before_myo"][data["ed_local_index"]]
         reduce_axes = tuple(index for index in range(3) if index != axis)
@@ -95,7 +97,6 @@ def render_myo_overlay_frame(
     rgb = _gray_rgb(mri, low, high)
     label = np.where(myo, 2, 0).astype(np.int16)
     overlay = overlay_label(rgb, label, alpha=overlay_alpha, contour_only=False)
-
     figure, axis = plt.subplots(figsize=(6.2, 6.2), dpi=110)
     axis.imshow(overlay, origin="lower")
     if np.any(myo):
@@ -116,12 +117,10 @@ def render_myo_overlay_frame(
         fontsize=10,
     )
     figure.legend(
-        handles=[
-            Patch(
-                facecolor=np.asarray(LABEL_COLORS[2]) / 255.0,
-                label="MYO label",
-            )
-        ],
+        handles=[Patch(
+            facecolor=np.asarray(LABEL_COLORS[2]) / 255.0,
+            label="MYO label",
+        )],
         loc="lower center",
         frameon=False,
     )
@@ -141,10 +140,10 @@ def _phase_name(original_index, ed_frame, es_frame):
     return "/".join(phases)
 
 
-def save_pinc_before_after_gifs(
+def save_physgaussian_before_after_gifs(
         sequence_npz,
         result_dir,
-        pinc_dir,
+        reconstruction_dir,
         before_output=None,
         after_output=None,
         slice_axis="z",
@@ -152,8 +151,11 @@ def save_pinc_before_after_gifs(
         duration=0.35,
         overlay_alpha=0.45,
         myo_label=2):
-    data = load_pinc_visualization_data(
-        sequence_npz, result_dir, pinc_dir, myo_label=myo_label
+    data = load_physgaussian_visualization_data(
+        sequence_npz,
+        result_dir,
+        reconstruction_dir,
+        myo_label=myo_label,
     )
     axis, resolved_slice = resolve_myo_slice(
         data, slice_axis=slice_axis, slice_index=slice_index
@@ -182,22 +184,22 @@ def save_pinc_before_after_gifs(
             myo=extract_slice(
                 data["before_myo"][local_index], axis, resolved_slice
             ),
-            stage_name="before PINC reconstruction",
+            stage_name="before PhysGaussian reconstruction",
             **common,
         ))
         after_frames.append(render_myo_overlay_frame(
             myo=extract_slice(
                 data["after_myo"][local_index], axis, resolved_slice
             ),
-            stage_name="after PINC reconstruction",
+            stage_name="after PhysGaussian reconstruction",
             **common,
         ))
 
     before_output = before_output or os.path.join(
-        pinc_dir, "myo_before_reconstruction.gif"
+        reconstruction_dir, "myo_before_reconstruction.gif"
     )
     after_output = after_output or os.path.join(
-        pinc_dir, "myo_after_reconstruction.gif"
+        reconstruction_dir, "myo_after_reconstruction.gif"
     )
     for output, frames in (
             (before_output, before_frames), (after_output, after_frames)):
@@ -213,10 +215,10 @@ def save_pinc_before_after_gifs(
 
 
 def main(config):
-    summary = save_pinc_before_after_gifs(
+    summary = save_physgaussian_before_after_gifs(
         sequence_npz=config.sequence_npz,
         result_dir=config.result_dir,
-        pinc_dir=config.pinc_dir,
+        reconstruction_dir=config.reconstruction_dir,
         before_output=config.before_output,
         after_output=config.after_output,
         slice_axis=config.slice_axis,
@@ -233,11 +235,11 @@ def main(config):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Visualize MYO labels before and after PINC reconstruction"
+        description="Visualize MYO before and after PhysGaussian reconstruction"
     )
     parser.add_argument("--sequence_npz", required=True)
     parser.add_argument("--result_dir", required=True)
-    parser.add_argument("--pinc_dir", required=True)
+    parser.add_argument("--reconstruction_dir", required=True)
     parser.add_argument("--before_output", default=None)
     parser.add_argument("--after_output", default=None)
     parser.add_argument("--slice_axis", choices=["x", "y", "z"], default="z")
