@@ -83,7 +83,8 @@ slice: `myo_before_reconstruction.gif` for propagated MYO and
 `myo_after_reconstruction.gif` for reconstructed MYO.
 
 The RTX 4090 preset uses at most 5,000 optimization epochs, 1,024 material
-Gaussians, 2,048 reconstruction samples per frame, 2,048 flux quadrature
+Gaussians, 4,096 reconstruction samples per frame (including boundary hard
+negatives), 2,048 flux quadrature
 points, and a 60-minute wall-clock stopping limit. These values can be changed
 with `PHYS_GAUSSIAN_EPOCHS`, `PHYS_GAUSSIAN_COUNT`,
 `PHYS_GAUSSIAN_RECON_POINTS`, `PHYS_GAUSSIAN_PHYSICS_POINTS`, and

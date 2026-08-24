@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 import torch
+from scipy import ndimage
 
 from PhysGaussianMyocardium import (
     DynamicMyocardiumGaussians,
@@ -12,7 +13,7 @@ from PhysGaussianMyocardium import (
     interpolate_pointode_velocity,
     reconstruction_loss,
 )
-from ReconstructMyocardiumPhysGaussian import build_parser
+from ReconstructMyocardiumPhysGaussian import build_parser, sample_mask_observations
 
 
 def simple_model(frame_count=2):
@@ -36,7 +37,7 @@ class PhysGaussianMyocardiumTests(unittest.TestCase):
         self.assertEqual(config.epochs, 5000)
         self.assertEqual(config.max_runtime_minutes, 60.0)
         self.assertEqual(config.num_gaussians, 1024)
-        self.assertEqual(config.reconstruction_points, 2048)
+        self.assertEqual(config.reconstruction_points, 4096)
         self.assertEqual(config.physics_points, 2048)
 
     def test_density_is_highest_near_gaussian_centers(self):
@@ -90,7 +91,24 @@ class PhysGaussianMyocardiumTests(unittest.TestCase):
         )
         self.assertAlmostEqual(float(result["continuity_residual"]), 0.0, places=6)
         self.assertAlmostEqual(float(result["flux_residual"]), 0.2, places=6)
-        self.assertAlmostEqual(float(result["total"]), 0.04, places=6)
+        self.assertAlmostEqual(float(result["anchor_volume_residual"][1]), 0.2, places=6)
+        self.assertAlmostEqual(float(result["total"]), 0.06, places=6)
+
+    def test_mask_sampler_concentrates_negatives_around_boundary(self):
+        mask = np.zeros((20, 20, 5), dtype=bool)
+        mask[7:13, 7:13, 2] = True
+        points, targets = sample_mask_observations(
+            mask,
+            400,
+            np.random.default_rng(9),
+            hard_negative_fraction=1.0,
+            boundary_band_voxels=2,
+        )
+        scale = np.asarray(mask.shape, dtype=np.float32) - 1.0
+        voxels = np.rint((points + 1.0) * scale / 2.0).astype(int)
+        negative_voxels = voxels[targets == 0]
+        band = ndimage.binary_dilation(mask, iterations=2) & ~mask
+        self.assertTrue(np.all(band[tuple(negative_voxels.T)]))
 
     def test_static_gaussians_and_zero_velocity_have_zero_cf_loss(self):
         model = simple_model()

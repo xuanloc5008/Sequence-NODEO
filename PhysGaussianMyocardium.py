@@ -86,6 +86,9 @@ def initialize_material_gaussians(
         myo_label=2,
         scale_voxels=0.9,
         neighbors=12,
+        deformation_regularization=0.25,
+        minimum_stretch=0.65,
+        maximum_stretch=1.5,
         seed=1234):
     """Fill ED MYO with persistent Gaussians and follow PointODE locally.
 
@@ -162,14 +165,28 @@ def initialize_material_gaussians(
         y_centered = (current - y_mean[:, None]) * sqrt_weights
         for gaussian_index in range(count):
             try:
-                affine_rows = np.linalg.lstsq(
-                    x_centered[gaussian_index],
-                    y_centered[gaussian_index],
-                    rcond=1.0e-4,
-                )[0]
+                x_local = x_centered[gaussian_index]
+                y_local = y_centered[gaussian_index]
+                normal = x_local.T @ x_local
+                normal_scale = max(float(np.trace(normal) / 3.0), 1.0e-6)
+                regularization = float(deformation_regularization) * normal_scale
+                # Ridge toward the identity map preserves motion along a SAX
+                # axis that is weakly observed by the local point neighborhood.
+                affine_rows = np.linalg.solve(
+                    normal + regularization * identity,
+                    x_local.T @ y_local + regularization * identity,
+                )
                 deformation = affine_rows.T.astype(np.float32)
                 if not np.all(np.isfinite(deformation)):
                     deformation = identity
+            except np.linalg.LinAlgError:
+                deformation = identity
+            try:
+                left, stretches, right = np.linalg.svd(deformation)
+                stretches = np.clip(
+                    stretches, float(minimum_stretch), float(maximum_stretch)
+                )
+                deformation = left @ np.diag(stretches) @ right
             except np.linalg.LinAlgError:
                 deformation = identity
             covariance = deformation @ base_covariance @ deformation.T
@@ -357,6 +374,7 @@ def conservation_flux_loss(
         frame_times,
         anchor_index,
         eta=1.0,
+        anchor_volume_weight=1.0,
         epsilon=1.0e-8):
     """Continuity residual plus zero-net-flux constraint for incompressible MYO."""
     volumes = torch.stack(list(volumes)) if not torch.is_tensor(volumes) else volumes
@@ -372,13 +390,19 @@ def conservation_flux_loss(
         volumes[1:] - volumes[:-1] - delta_time * midpoint_flux
     ) / denominator
     flux_residual = delta_time * midpoint_flux / denominator
-    total = torch.mean(
+    anchor_volume_residual = (volumes - reference_volume) / denominator
+    pairwise_loss = torch.mean(
         continuity_residual.square() + float(eta) * flux_residual.square()
+    )
+    total = (
+        pairwise_loss
+        + float(anchor_volume_weight) * torch.mean(anchor_volume_residual.square())
     )
     return {
         "total": total,
         "continuity_residual": continuity_residual,
         "flux_residual": flux_residual,
+        "anchor_volume_residual": anchor_volume_residual,
         "midpoint_flux": midpoint_flux,
         "reference_volume": reference_volume,
     }
@@ -393,6 +417,7 @@ def gaussian_conservation_flux_loss(
         density_threshold=0.5,
         temperature=0.1,
         eta=1.0,
+        anchor_volume_weight=1.0,
         domain_volume=8.0,
         gaussian_chunk=256):
     """Compute differentiable volume and closed-surface flux from Gaussians."""
@@ -437,6 +462,7 @@ def gaussian_conservation_flux_loss(
         frame_times,
         anchor_index=anchor_index,
         eta=eta,
+        anchor_volume_weight=anchor_volume_weight,
     )
     return {
         "total": cf["total"],
@@ -444,6 +470,7 @@ def gaussian_conservation_flux_loss(
         "fluxes": torch.stack(fluxes),
         "continuity_residual": cf["continuity_residual"],
         "flux_residual": cf["flux_residual"],
+        "anchor_volume_residual": cf["anchor_volume_residual"],
         "reference_volume": cf["reference_volume"],
     }
 

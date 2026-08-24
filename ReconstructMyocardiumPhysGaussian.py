@@ -10,6 +10,7 @@ import time
 
 import nibabel as nib
 import numpy as np
+from scipy import ndimage
 import torch
 
 from PhysGaussianMyocardium import (
@@ -102,8 +103,13 @@ def load_reconstruction_inputs(sequence_path, result_dir, myo_label=2):
     }
 
 
-def sample_mask_observations(mask, count, rng):
-    """Balanced positive/negative voxel samples for volumetric reconstruction."""
+def sample_mask_observations(
+        mask,
+        count,
+        rng,
+        hard_negative_fraction=0.75,
+        boundary_band_voxels=3):
+    """Sample foreground plus hard negatives around both MYO boundaries."""
     mask = np.asarray(mask, dtype=bool)
     positive = np.argwhere(mask)
     negative = np.argwhere(~mask)
@@ -115,12 +121,32 @@ def sample_mask_observations(mask, count, rng):
         positive.shape[0], size=positive_count,
         replace=positive.shape[0] < positive_count,
     )
-    negative_indices = rng.choice(
-        negative.shape[0], size=negative_count,
-        replace=negative.shape[0] < negative_count,
+    boundary_band = np.logical_and(
+        ndimage.binary_dilation(mask, iterations=int(boundary_band_voxels)),
+        ~mask,
     )
+    hard_negative = np.argwhere(boundary_band)
+    hard_count = min(
+        negative_count,
+        int(round(negative_count * float(hard_negative_fraction))),
+    ) if hard_negative.shape[0] else 0
+    global_count = negative_count - hard_count
+    negative_parts = []
+    if hard_count:
+        hard_indices = rng.choice(
+            hard_negative.shape[0], size=hard_count,
+            replace=hard_negative.shape[0] < hard_count,
+        )
+        negative_parts.append(hard_negative[hard_indices])
+    if global_count:
+        global_indices = rng.choice(
+            negative.shape[0], size=global_count,
+            replace=negative.shape[0] < global_count,
+        )
+        negative_parts.append(negative[global_indices])
+    sampled_negative = np.concatenate(negative_parts, axis=0)
     coordinates = np.concatenate(
-        [positive[positive_indices], negative[negative_indices]], axis=0
+        [positive[positive_indices], sampled_negative], axis=0
     )
     targets = np.concatenate([
         np.ones(positive_count, dtype=np.float32),
@@ -236,13 +262,17 @@ def save_outputs(
     fluxes = physics["fluxes"].detach().cpu().numpy()
     continuity = physics["continuity_residual"].detach().cpu().numpy()
     flux_residual = physics["flux_residual"].detach().cpu().numpy()
+    anchor_volume_residual = (
+        physics["anchor_volume_residual"].detach().cpu().numpy()
+    )
     with open(
             os.path.join(output_dir, "conservation_flux_metrics.csv"),
             "w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow([
             "local_frame", "original_frame", "time", "volume", "flux",
-            "continuity_residual_to_next", "flux_residual_to_next",
+            "anchor_volume_residual", "continuity_residual_to_next",
+            "flux_residual_to_next",
         ])
         for frame_index in range(len(volumes)):
             writer.writerow([
@@ -251,9 +281,43 @@ def save_outputs(
                 float(inputs["frame_times"][frame_index]),
                 float(volumes[frame_index]),
                 float(fluxes[frame_index]),
+                float(anchor_volume_residual[frame_index]),
                 "" if frame_index == len(continuity) else float(continuity[frame_index]),
                 "" if frame_index == len(flux_residual) else float(flux_residual[frame_index]),
             ])
+
+    with open(
+            os.path.join(output_dir, "reconstruction_metrics.csv"),
+            "w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow([
+            "local_frame", "original_frame", "target_voxels",
+            "reconstructed_voxels", "voxel_ratio", "dice_to_input",
+        ])
+        voxel_ratios = []
+        dice_scores = []
+        for frame_index, reconstructed in enumerate(corrected_myo):
+            target = inputs["frame_labels"][frame_index] == inputs["myo_label"]
+            intersection = int(np.logical_and(reconstructed, target).sum())
+            target_count = int(target.sum())
+            reconstructed_count = int(reconstructed.sum())
+            denominator = target_count + reconstructed_count
+            dice = 1.0 if denominator == 0 else 2.0 * intersection / denominator
+            voxel_ratio = reconstructed_count / max(target_count, 1)
+            voxel_ratios.append(voxel_ratio)
+            dice_scores.append(dice)
+            writer.writerow([
+                frame_index,
+                int(inputs["selected_indices"][frame_index]),
+                target_count,
+                reconstructed_count,
+                voxel_ratio,
+                dice,
+            ])
+    print(
+        "Full-volume validation: mean Dice=%.4f | voxel ratio=%.4f..%.4f"
+        % (np.mean(dice_scores), np.min(voxel_ratios), np.max(voxel_ratios))
+    )
 
     if save_meshes:
         from skimage.measure import marching_cubes
@@ -302,6 +366,9 @@ def train(config):
         myo_label=config.myo_label,
         scale_voxels=config.scale_voxels,
         neighbors=config.deformation_neighbors,
+        deformation_regularization=config.deformation_regularization,
+        minimum_stretch=config.minimum_stretch,
+        maximum_stretch=config.maximum_stretch,
         seed=config.seed,
     )
     model = DynamicMyocardiumGaussians(
@@ -356,7 +423,11 @@ def train(config):
         targets_by_frame = []
         for mask in target_masks:
             points, targets = sample_mask_observations(
-                mask, config.reconstruction_points, rng
+                mask,
+                config.reconstruction_points,
+                rng,
+                hard_negative_fraction=config.hard_negative_fraction,
+                boundary_band_voxels=config.boundary_band_voxels,
             )
             points_by_frame.append(torch.from_numpy(points).to(device))
             targets_by_frame.append(torch.from_numpy(targets).to(device))
@@ -385,6 +456,7 @@ def train(config):
             density_threshold=config.density_threshold,
             temperature=config.temperature,
             eta=config.eta,
+            anchor_volume_weight=config.anchor_volume_weight,
             gaussian_chunk=config.gaussian_chunk,
         )
         total = (
@@ -466,6 +538,7 @@ def train(config):
             density_threshold=config.density_threshold,
             temperature=config.temperature,
             eta=config.eta,
+            anchor_volume_weight=config.anchor_volume_weight,
             gaussian_chunk=config.gaussian_chunk,
         )
     density_sequence = evaluate_density_grid(
@@ -503,12 +576,15 @@ def build_parser():
     parser.add_argument("--epochs", type=int, default=5000)
     parser.add_argument("--max_runtime_minutes", type=float, default=60.0)
     parser.add_argument("--num_gaussians", type=int, default=1024)
-    parser.add_argument("--reconstruction_points", type=int, default=2048)
+    parser.add_argument("--reconstruction_points", type=int, default=4096)
     parser.add_argument("--physics_points", type=int, default=2048)
     parser.add_argument("--gaussian_chunk", type=int, default=256)
     parser.add_argument("--inference_point_chunk", type=int, default=8192)
     parser.add_argument("--scale_voxels", type=float, default=0.9)
     parser.add_argument("--deformation_neighbors", type=int, default=12)
+    parser.add_argument("--deformation_regularization", type=float, default=0.25)
+    parser.add_argument("--minimum_stretch", type=float, default=0.65)
+    parser.add_argument("--maximum_stretch", type=float, default=1.5)
     parser.add_argument("--velocity_neighbors", type=int, default=8)
     parser.add_argument("--max_velocity_support", type=int, default=16384)
     parser.add_argument("--max_center_offset", type=float, default=0.25)
@@ -516,11 +592,14 @@ def build_parser():
     parser.add_argument("--density_threshold", type=float, default=1.0)
     parser.add_argument("--temperature", type=float, default=0.1)
     parser.add_argument("--ground_truth_weight", type=float, default=2.0)
+    parser.add_argument("--hard_negative_fraction", type=float, default=0.75)
+    parser.add_argument("--boundary_band_voxels", type=int, default=3)
     parser.add_argument("--lambda_reconstruction", type=float, default=1.0)
     parser.add_argument("--lambda_advection", type=float, default=1.0)
     parser.add_argument("--lambda_conservation_flux", type=float, default=1.0)
     parser.add_argument("--covariance_advection_weight", type=float, default=0.1)
     parser.add_argument("--eta", type=float, default=1.0)
+    parser.add_argument("--anchor_volume_weight", type=float, default=1.0)
     parser.add_argument("--lr", type=float, default=0.005)
     parser.add_argument("--lr_interval", type=int, default=500)
     parser.add_argument("--lr_factor", type=float, default=0.9)
